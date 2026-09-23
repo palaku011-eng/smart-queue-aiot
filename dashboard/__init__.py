@@ -1,0 +1,1 @@
+"""Local Smart Queue dashboard."""
