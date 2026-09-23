@@ -18,27 +18,29 @@ Confirmed:
 
 
 
-\- Entry IR sensor OUT -> ESP32 GPIO 18
+\- ESP32 board/model: ESP32 DevKit V1 (ESP32-WROOM-32)
 
-\- Exit IR sensor OUT -> ESP32 GPIO 19
+\- Entry IR sensor OUT: GPIO 18
 
-\- LCD SDA -> ESP32 GPIO 21
+\- Exit IR sensor OUT: GPIO 19
 
-\- LCD SCL -> ESP32 GPIO 22
+\- IR sensor active state when object is detected: LOW
 
-\- LCD type -> 16x2 with I2C backpack
+\- LCD type: 16x2 I2C
+
+\- LCD I2C address: 0x27
+
+\- LCD SDA: GPIO 21
+
+\- LCD SCL: GPIO 22
+
+\- LCD VCC: ESP32 VN / 5V
+
+\- LCD GND: ESP32 GND
 
 
 
-Still to confirm:
-
-
-
-\- Exact ESP32 model
-
-\- IR sensor active state: HIGH or LOW
-
-\- LCD I2C address
+Hardware note: Verify the LCD I2C backpack's voltage-level compatibility with ESP32 3.3V GPIO because the backpack is powered from 5V.
 
 
 
