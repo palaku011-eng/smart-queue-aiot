@@ -29,7 +29,7 @@ TARGET = "future_status"
 FEATURES = [
     "queue_count", "entry_rate_per_min", "exit_rate_per_min",
     "net_growth_rate_per_min", "rolling_avg_queue", "queue_trend",
-    "estimated_wait_min", "current_status", "minute",
+    "estimated_wait_min", "current_status",
 ]
 CATEGORICAL_FEATURES = ["queue_trend", "current_status"]
 NUMERIC_FEATURES = [field for field in FEATURES if field not in CATEGORICAL_FEATURES]

@@ -95,6 +95,8 @@ class TestExportModel(unittest.TestCase):
     def test_feature_order_preserved(self) -> None:
         self.assertEqual(self.metadata["feature_columns"], FEATURES)
         self.assertEqual(list(self.result["model"].feature_names_in_), FEATURES)
+        self.assertNotIn("minute", self.metadata["feature_columns"])
+        self.assertNotIn("minute", self.result["model"].feature_names_in_)
 
     def test_class_label_order(self) -> None:
         self.assertEqual(self.metadata["class_labels"], ["LOW", "MEDIUM", "HIGH"])

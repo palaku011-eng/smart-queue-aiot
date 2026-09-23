@@ -31,7 +31,7 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
         raise ValueError(f"Missing required features: {missing}")
     if extra:
         raise ValueError(f"Unexpected input features: {extra}")
-    for field in ("minute", "queue_count"):
+    for field in ("queue_count",):
         value = snapshot[field]
         if isinstance(value, bool) or not isinstance(value, Integral):
             raise TypeError(f"{field} must be a non-negative integer")
@@ -131,7 +131,7 @@ class QueuePredictor:
 def main() -> None:
     """Predict one demonstration snapshot using the saved deployment model."""
     snapshot = {
-        "minute": 45, "queue_count": 7, "entry_rate_per_min": 1.4,
+        "queue_count": 7, "entry_rate_per_min": 1.4,
         "exit_rate_per_min": 0.6, "net_growth_rate_per_min": 0.8,
         "rolling_avg_queue": 6.2, "queue_trend": "RISING",
         "estimated_wait_min": 11.7, "current_status": "MEDIUM",

@@ -1,5 +1,5 @@
 {
-  "selected_model": "Random Forest",
+  "selected_model": "Decision Tree",
   "prediction_horizon_minutes": 10,
   "training_rows": 22000,
   "feature_columns": [
@@ -10,8 +10,7 @@
     "rolling_avg_queue",
     "queue_trend",
     "estimated_wait_min",
-    "current_status",
-    "minute"
+    "current_status"
   ],
   "target_column": "future_status",
   "class_labels": [
@@ -19,9 +18,9 @@
     "MEDIUM",
     "HIGH"
   ],
-  "held_out_accuracy": 0.8240909090909091,
-  "held_out_balanced_accuracy": 0.8093235309479692,
-  "held_out_macro_f1": 0.8000006223140557,
+  "held_out_accuracy": 0.7611363636363636,
+  "held_out_balanced_accuracy": 0.7354476245716581,
+  "held_out_macro_f1": 0.7224647789969468,
   "dataset_path": "data/synthetic/ml_queue_dataset.csv",
   "sklearn_version": "1.9.1"
 }

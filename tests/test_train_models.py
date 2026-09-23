@@ -58,12 +58,26 @@ class TestTrainModels(unittest.TestCase):
         self.assertEqual(FEATURES, [
             "queue_count", "entry_rate_per_min", "exit_rate_per_min",
             "net_growth_rate_per_min", "rolling_avg_queue", "queue_trend",
-            "estimated_wait_min", "current_status", "minute",
+            "estimated_wait_min", "current_status",
         ])
         self.assertEqual(CATEGORICAL_FEATURES, ["queue_trend", "current_status"])
         self.assertEqual(set(NUMERIC_FEATURES), set(FEATURES) - set(CATEGORICAL_FEATURES))
         for model in self.results["models"].values():
             self.assertEqual(list(model.feature_names_in_), FEATURES)
+
+    def test_minute_is_not_a_model_feature(self) -> None:
+        self.assertNotIn("minute", FEATURES)
+        self.assertNotIn("minute", NUMERIC_FEATURES)
+        without_minute = self.dataset.drop(columns="minute")
+        results = train_and_evaluate(without_minute)
+        for name, model in results["models"].items():
+            self.assertNotIn("minute", model.feature_names_in_)
+            np.testing.assert_array_equal(
+                model.predict(without_minute[FEATURES]),
+                self.results["models"][name].predict(self.dataset[FEATURES]),
+            )
+            self.assertEqual(results["evaluations"][name]["macro_f1"],
+                             self.results["evaluations"][name]["macro_f1"])
 
     def test_split_has_no_run_overlap(self) -> None:
         train, test = split_by_run(self.dataset)

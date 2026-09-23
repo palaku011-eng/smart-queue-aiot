@@ -50,7 +50,7 @@ class TestPredict(unittest.TestCase):
             "target_column": TARGET, "prediction_horizon_minutes": 10,
         }
         self.snapshot = {
-            "minute": 45, "queue_count": 7, "entry_rate_per_min": 1.4,
+            "queue_count": 7, "entry_rate_per_min": 1.4,
             "exit_rate_per_min": 0.6, "net_growth_rate_per_min": 0.8,
             "rolling_avg_queue": 6.2, "queue_trend": "RISING",
             "estimated_wait_min": 11.7, "current_status": "MEDIUM",
@@ -68,6 +68,7 @@ class TestPredict(unittest.TestCase):
         return QueuePredictor(self.model_path, self.metadata_path)
 
     def test_valid_snapshot_and_result_structure(self) -> None:
+        self.assertNotIn("minute", self.snapshot)
         result = self._predictor().predict(self.snapshot)
         self.assertEqual(result, {
             "predicted_status": "HIGH", "prediction_horizon_minutes": 10,
@@ -84,8 +85,8 @@ class TestPredict(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "current_status"):
                 self._predictor().predict({**self.snapshot, "current_status": value})
 
-    def test_negative_queue_and_minute(self) -> None:
-        for field in ("queue_count", "minute"):
+    def test_negative_queue(self) -> None:
+        for field in ("queue_count",):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 self._predictor().predict({**self.snapshot, field: -1})
 
@@ -116,7 +117,7 @@ class TestPredict(unittest.TestCase):
                         validate_snapshot({**self.snapshot, field: value})
 
     def test_booleans_and_noninteger_counts_rejected(self) -> None:
-        for field in ("queue_count", "minute"):
+        for field in ("queue_count",):
             for value in (True, False, 7.0, "7", None):
                 with self.subTest(field=field, value=value), self.assertRaisesRegex(TypeError, field):
                     validate_snapshot({**self.snapshot, field: value})
@@ -139,6 +140,10 @@ class TestPredict(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected input features"):
             self._predictor().predict({**self.snapshot, "future_status": "HIGH"})
 
+    def test_minute_is_not_accepted_as_a_live_feature(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unexpected input features.*minute"):
+            self._predictor().predict({**self.snapshot, "minute": 45})
+
     def test_non_mapping_snapshot_rejected(self) -> None:
         with self.assertRaisesRegex(TypeError, "mapping"):
             self._predictor().predict([])
@@ -152,7 +157,7 @@ class TestPredict(unittest.TestCase):
             QueuePredictor(self.model_path, self.root / "missing.json")
 
     def test_metadata_feature_mismatch(self) -> None:
-        for columns in (FEATURES[:-1], list(reversed(FEATURES)), [*FEATURES, "run_id"]):
+        for columns in (FEATURES[:-1], list(reversed(FEATURES)), [*FEATURES, "run_id"], [*FEATURES, "minute"]):
             self.metadata["feature_columns"] = columns
             self._save_metadata()
             with self.subTest(columns=columns), self.assertRaisesRegex(ValueError, "feature_columns"):
