@@ -1,0 +1,27 @@
+{
+  "selected_model": "Random Forest",
+  "prediction_horizon_minutes": 10,
+  "training_rows": 22000,
+  "feature_columns": [
+    "queue_count",
+    "entry_rate_per_min",
+    "exit_rate_per_min",
+    "net_growth_rate_per_min",
+    "rolling_avg_queue",
+    "queue_trend",
+    "estimated_wait_min",
+    "current_status",
+    "minute"
+  ],
+  "target_column": "future_status",
+  "class_labels": [
+    "LOW",
+    "MEDIUM",
+    "HIGH"
+  ],
+  "held_out_accuracy": 0.8240909090909091,
+  "held_out_balanced_accuracy": 0.8093235309479692,
+  "held_out_macro_f1": 0.8000006223140557,
+  "dataset_path": "data/synthetic/ml_queue_dataset.csv",
+  "sklearn_version": "1.9.1"
+}
