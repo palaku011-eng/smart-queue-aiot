@@ -29,3 +29,7 @@ Thumbs.db
 # Arduino / ESP32 secrets
 firmware/secrets.h
 firmware/config_private.h
+
+# Generated datasets
+data/synthetic/*.csv
+data/real/*.csv
