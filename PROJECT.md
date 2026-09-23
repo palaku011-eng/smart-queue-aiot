@@ -40,6 +40,16 @@ Confirmed:
 
 
 
+Arduino board profile:
+
+\- Board name: DOIT ESP32 DEVKIT V1
+
+\- FQBN: esp32:esp32:esp32doit-devkit-v1
+
+\- ESP32 Arduino core version: 3.3.11
+
+
+
 Hardware note: Verify the LCD I2C backpack's voltage-level compatibility with ESP32 3.3V GPIO because the backpack is powered from 5V.
 
 
