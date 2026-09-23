@@ -1,0 +1,31 @@
+# Python virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment variables / secrets
+.env
+*.env
+
+# IDE files
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# ML generated models
+*.pkl
+*.joblib
+
+# Temporary files
+*.tmp
+*.log
+
+# Arduino / ESP32 secrets
+firmware/secrets.h
+firmware/config_private.h
