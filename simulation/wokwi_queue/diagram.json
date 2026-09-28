@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "author": "Smart Queue AIoT",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-v1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+
+    {
+      "type": "wokwi-lcd1602",
+      "id": "lcd",
+      "top": 250,
+      "left": -20,
+      "attrs": { "pins": "i2c", "i2cAddress": "0x27" }
+    },
+
+    {
+      "type": "wokwi-pushbutton",
+      "id": "entryBtn",
+      "top": -80,
+      "left": -180,
+      "attrs": { "color": "green", "label": "ENTRY IR", "bounce": "0" }
+    },
+
+    {
+      "type": "wokwi-pushbutton",
+      "id": "exitBtn",
+      "top": 40,
+      "left": -180,
+      "attrs": { "color": "blue", "label": "EXIT IR", "bounce": "0" }
+    },
+
+    {
+      "type": "wokwi-led",
+      "id": "redLed",
+      "top": -80,
+      "left": 250,
+      "attrs": { "color": "red", "label": "HIGH QUEUE" }
+    },
+
+    {
+      "type": "wokwi-led",
+      "id": "greenLed",
+      "top": 20,
+      "left": 250,
+      "attrs": { "color": "green", "label": "NORMAL" }
+    },
+
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": -30,
+      "left": 200,
+      "attrs": { "value": "220" }
+    },
+
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": 70,
+      "left": 200,
+      "attrs": { "value": "220" }
+    }
+  ],
+
+  "connections": [
+    [ "esp:D21", "lcd:SDA", "green", [] ],
+    [ "esp:D22", "lcd:SCL", "blue", [] ],
+    [ "esp:VIN", "lcd:VCC", "red", [] ],
+    [ "esp:GND.2", "lcd:GND", "black", [] ],
+
+    [ "esp:D18", "entryBtn:1.l", "green", [] ],
+    [ "entryBtn:2.l", "esp:GND.1", "black", [] ],
+
+    [ "esp:D19", "exitBtn:1.l", "blue", [] ],
+    [ "exitBtn:2.l", "esp:GND.1", "black", [] ],
+
+    [ "esp:D4", "r1:1", "red", [] ],
+    [ "r1:2", "redLed:A", "red", [] ],
+    [ "redLed:C", "esp:GND.2", "black", [] ],
+
+    [ "esp:D5", "r2:1", "green", [] ],
+    [ "r2:2", "greenLed:A", "green", [] ],
+    [ "greenLed:C", "esp:GND.2", "black", [] ],
+
+    [ "esp:TX0", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX0", "$serialMonitor:TX", "", [] ]
+  ],
+
+  "dependencies": {}
+}

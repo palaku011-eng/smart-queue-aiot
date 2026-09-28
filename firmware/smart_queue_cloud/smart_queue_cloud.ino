@@ -26,6 +26,8 @@ constexpr uint8_t LCD_COLUMNS = 16;
 constexpr uint8_t LCD_ROWS = 2;
 constexpr uint32_t SERIAL_BAUD = 115200;
 constexpr uint32_t DEBOUNCE_MS = 50;
+constexpr uint32_t SERIAL_TELEMETRY_INTERVAL_MS = 1000;
+constexpr size_t SERIAL_TX_BUFFER_BYTES = 512;
 constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 10000;
 constexpr uint32_t UPLOAD_INTERVAL_MS = 20000;
 constexpr uint32_t CLOUD_CONNECT_TIMEOUT_MS = 3000;
@@ -426,6 +428,8 @@ struct CloudResult {
 QueueHandle_t uploadRequests = nullptr;
 QueueHandle_t uploadResults = nullptr;
 bool cloudBusy = false;
+bool latestCloudUploadSucceeded = false;  // Owned by loop(), updated via uploadResults.
+uint32_t lastSerialTelemetryMs = 0;
 uint32_t lastUploadFinishedMs = 0;
 
 int writeSnapshot(const CloudSnapshot& snapshot) {
@@ -482,6 +486,42 @@ void startCloud() {
   Serial.println("ThingSpeak telemetry ready | Minimum upload interval: 20 seconds");
 }
 
+// Local state is owned by loop(). The worker receives only copies through the
+// existing RTOS queues; never read worker/client state directly from Serial.
+CloudSnapshot captureTelemetry(uint32_t now) {
+  CloudSnapshot snapshot{};
+  snapshot.queueCount = queueCount;
+  analytics.rates(now, snapshot.entryRate, snapshot.exitRate);
+  snapshot.netGrowthRate = snapshot.entryRate - snapshot.exitRate;
+  snapshot.rollingAverageQueue = analytics.averageQueue(queueCount);
+  snapshot.estimatedWait = estimatedWaitMinutes();
+  const char* status = queueStatus();
+  snapshot.statusCode = strcmp(status, "LOW") == 0 ? 0 :
+                        strcmp(status, "MEDIUM") == 0 ? 1 : 2;
+  snapshot.trendCode = analytics.trendCode();
+  return snapshot;
+}
+
+void updateSerialTelemetry(uint32_t now) {
+  if (uint32_t(now - lastSerialTelemetryMs) < SERIAL_TELEMETRY_INTERVAL_MS) {
+    return;
+  }
+  lastSerialTelemetryMs = now;
+  const CloudSnapshot snapshot = captureTelemetry(now);
+  char line[384];
+  const int length = snprintf(line, sizeof(line),
+      "SQ|q=%lu|er=%.3f|xr=%.3f|ng=%.3f|avg=%.3f|wait=%.3f|status=%d|trend=%d|wifi=%d|cloud=%d\n",
+      static_cast<unsigned long>(snapshot.queueCount), snapshot.entryRate,
+      snapshot.exitRate, snapshot.netGrowthRate, snapshot.rollingAverageQueue,
+      snapshot.estimatedWait, snapshot.statusCode, snapshot.trendCode,
+      WiFi.status() == WL_CONNECTED ? 1 : 0, latestCloudUploadSucceeded ? 1 : 0);
+  // Drop this periodic observation if the UART is backed up; never wait for USB.
+  if (length > 0 && length < static_cast<int>(sizeof(line)) &&
+      Serial.availableForWrite() >= length) {
+    Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+  }
+}
+
 void updateCloud(uint32_t now) {
   if (uploadRequests == nullptr) {
     return;
@@ -490,6 +530,7 @@ void updateCloud(uint32_t now) {
   if (xQueueReceive(uploadResults, &result, 0) == pdTRUE) {
     cloudBusy = false;
     lastUploadFinishedMs = now;
+    latestCloudUploadSucceeded = result.code == 200;
     if (result.code == 200) {
       Serial.print("ThingSpeak upload OK | Queue: ");
       Serial.println(result.queueCount);
@@ -504,22 +545,14 @@ void updateCloud(uint32_t now) {
       uint32_t(now - lastUploadFinishedMs) < UPLOAD_INTERVAL_MS) {
     return;
   }
-  CloudSnapshot snapshot{};
-  snapshot.queueCount = queueCount;
-  analytics.rates(now, snapshot.entryRate, snapshot.exitRate);
-  snapshot.netGrowthRate = snapshot.entryRate - snapshot.exitRate;
-  snapshot.rollingAverageQueue = analytics.averageQueue(queueCount);
-  snapshot.estimatedWait = estimatedWaitMinutes();
-  const char* status = queueStatus();
-  snapshot.statusCode = strcmp(status, "LOW") == 0 ? 0 :
-                        strcmp(status, "MEDIUM") == 0 ? 1 : 2;
-  snapshot.trendCode = analytics.trendCode();
+  const CloudSnapshot snapshot = captureTelemetry(now);
   if (xQueueSend(uploadRequests, &snapshot, 0) == pdTRUE) {
     cloudBusy = true;
   }
 }
 
 void setup() {
+  Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);
   Serial.begin(SERIAL_BAUD);
   Serial.println("Smart Queue System Starting");
   Serial.printf("Entry sensor: GPIO %u ACTIVE LOW\n", ENTRY_PIN);
@@ -549,4 +582,5 @@ void loop() {
   updateDisplay(now);
   updateWiFi(millis());
   updateCloud(now);
+  updateSerialTelemetry(now);
 }

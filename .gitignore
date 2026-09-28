@@ -34,3 +34,5 @@ firmware/config_private.h
 # Generated datasets
 data/synthetic/*.csv
 data/real/*.csv
+
+simulation/wokwi_queue/build/

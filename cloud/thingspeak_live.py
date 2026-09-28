@@ -7,14 +7,12 @@ import os
 import re
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
-
-from ml.predict import QueuePredictor, validate_snapshot
-from ml.train_models import FEATURES
 
 
 DEFAULT_CHANNEL_ID = 3506484
@@ -69,9 +67,13 @@ def fetch_latest_entry(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Fetch one JSON entry; never include request URLs or server text in errors."""
+    return _fetch_json(build_url(channel_id, read_api_key), timeout)
+
+
+def _fetch_json(url: str, timeout: float) -> dict[str, Any]:
+    """Perform a server-side request with sanitized errors for both endpoints."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ThingSpeakError("HTTP timeout must be a finite positive number")
-    url = build_url(channel_id, read_api_key)
     try:
         with urlopen(url, timeout=timeout) as response:
             body = response.read()
@@ -103,6 +105,58 @@ def fetch_latest_entry(
     return payload
 
 
+def validate_results(results: int | str) -> int:
+    """Accept only an integer count in ThingSpeak's 1..8000 range."""
+    if type(results) is int:
+        count = results
+    elif isinstance(results, str) and re.fullmatch(r"[0-9]{1,4}", results):
+        count = int(results)
+    else:
+        raise ThingSpeakError("results must be an integer from 1 to 8000")
+    if not 1 <= count <= 8000:
+        raise ThingSpeakError("results must be an integer from 1 to 8000")
+    return count
+
+
+def build_history_url(channel_id: int | str | None = None, read_api_key: str | None = None,
+                      results: int | str = 100) -> str:
+    """Build a private or public history endpoint without exposing it to browsers."""
+    count = validate_results(results)
+    url = build_url(channel_id, read_api_key).replace("/feeds/last.json", "/feeds.json")
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{urlencode({'results': count})}"
+
+
+def parse_timestamp(value: str) -> datetime:
+    """Require a timezone-aware cloud timestamp and convert it to UTC."""
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            raise ValueError
+        return timestamp.astimezone(timezone.utc)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        raise ThingSpeakError("Malformed telemetry: created_at must be a valid timestamp with timezone") from None
+
+
+def parse_history(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Validate every returned feed; never manufacture or silently replace bad rows."""
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("feeds"), list):
+        raise ThingSpeakError("Malformed ThingSpeak history: expected feeds list")
+    records = []
+    for feed in payload["feeds"]:
+        entry = parse_telemetry(feed)
+        records.append({"entry_id": entry["entry_id"], "created_at": entry["created_at"], **entry["telemetry"]})
+    return sorted(records, key=lambda record: (parse_timestamp(record["created_at"]), record["entry_id"]))
+
+
+def fetch_history(channel_id: int | str | None = None, read_api_key: str | None = None,
+                  results: int | str = 100, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """Fetch at most the requested real records through the shared HTTP/parser path."""
+    count = validate_results(results)
+    records = parse_history(_fetch_json(build_history_url(channel_id, read_api_key, count), timeout))
+    return records[-count:]
+
+
 def _number(value: Any, field: str) -> float:
     """Parse a finite decimal number without accepting boolean or container values."""
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
@@ -132,6 +186,7 @@ def parse_telemetry(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ThingSpeakError("Malformed telemetry: entry_id must be positive")
     if not isinstance(payload["created_at"], str):
         raise ThingSpeakError("Malformed telemetry: created_at must be text")
+    parse_timestamp(payload["created_at"])
     status = _integer(payload["field7"], "field7")
     trend = _integer(payload["field8"], "field8")
     if status not in STATUS_CODES:
@@ -139,36 +194,61 @@ def parse_telemetry(payload: Mapping[str, Any]) -> dict[str, Any]:
     if trend not in TREND_CODES:
         raise ThingSpeakError("Malformed telemetry: field8 trend code must be -1, 0, or 1")
     snapshot = {"queue_count": _integer(payload["field1"], "field1")}
+    if snapshot["queue_count"] < 0:
+        raise ThingSpeakError("Malformed telemetry: field1 must be non-negative")
     for field, feature in NUMERIC_FIELDS.items():
         snapshot[feature] = _number(payload[field], field)
+        if field != "field4" and snapshot[feature] < 0:
+            raise ThingSpeakError(f"Malformed telemetry: {field} must be non-negative")
     snapshot["queue_trend"] = TREND_CODES[trend]
     snapshot["current_status"] = STATUS_CODES[status]
-    try:
-        validate_snapshot(snapshot)
-    except (TypeError, ValueError) as error:
-        raise ThingSpeakError(f"Malformed telemetry: {error}") from None
-    return {"entry_id": entry_id, "created_at": payload["created_at"],
-            "telemetry": {feature: snapshot[feature] for feature in FEATURES}}
+    # Wire telemetry has its own schema; parsing must not import the ML stack.
+    telemetry = {feature: snapshot[feature] for feature in (
+        "queue_count", "entry_rate_per_min", "exit_rate_per_min",
+        "net_growth_rate_per_min", "rolling_avg_queue", "queue_trend",
+        "estimated_wait_min", "current_status",
+    )}
+    return {"entry_id": entry_id, "created_at": payload["created_at"], "telemetry": telemetry}
+
+
+def _create_predictor() -> Any:
+    """Load the ML dependency only when a prediction is explicitly requested."""
+    from ml.predict import QueuePredictor
+
+    return QueuePredictor()
+
 
 
 class ThingSpeakLive:
     """Reuse a cached predictor across fetches without retaining telemetry history."""
 
     def __init__(self, channel_id: int | str | None = None, read_api_key: str | None = None,
-                 timeout: float = DEFAULT_TIMEOUT_SECONDS, predictor: QueuePredictor | None = None) -> None:
+                 timeout: float = DEFAULT_TIMEOUT_SECONDS, predictor: Any = None) -> None:
         self.channel_id = channel_id
         self._read_api_key = read_api_key
         self.timeout = timeout
         self._predictor = predictor
 
+    def poll_telemetry(self) -> dict[str, Any]:
+        """Fetch validated telemetry without importing or calling any ML code."""
+        return parse_telemetry(fetch_latest_entry(self.channel_id, self._read_api_key, self.timeout))
+
+    def history(self, results: int | str = 100) -> list[dict[str, Any]]:
+        """Fetch history without importing the ML stack."""
+        return fetch_history(self.channel_id, self._read_api_key, results, self.timeout)
+
+    def predict_telemetry(self, entry: Mapping[str, Any]) -> dict[str, Any]:
+        """Predict from an already-fetched entry without another cloud request."""
+        if self._predictor is None:
+            self._predictor = _create_predictor()
+        return self._predictor.predict(entry["telemetry"])
+
     def poll(self, previous_entry_id: int | None = None) -> dict[str, Any] | None:
         """Fetch and predict once; return None for a repeated entry in watch mode."""
-        entry = parse_telemetry(fetch_latest_entry(self.channel_id, self._read_api_key, self.timeout))
+        entry = self.poll_telemetry()
         if entry["entry_id"] == previous_entry_id:
             return None
-        if self._predictor is None:
-            self._predictor = QueuePredictor()
-        return {**entry, "prediction": self._predictor.predict(entry["telemetry"])}
+        return {**entry, "prediction": self.predict_telemetry(entry)}
 
 
 def print_result(result: Mapping[str, Any]) -> None:

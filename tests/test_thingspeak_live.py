@@ -11,8 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 from cloud.thingspeak_live import (
     ThingSpeakError, ThingSpeakLive, build_url, fetch_latest_entry,
     main, parse_telemetry, print_result, watch,
+    build_history_url, fetch_history, parse_history, validate_results,
 )
-from ml.train_models import FEATURES
+FEATURES = [
+    "queue_count", "entry_rate_per_min", "exit_rate_per_min", "net_growth_rate_per_min",
+    "rolling_avg_queue", "queue_trend", "estimated_wait_min", "current_status",
+]
 
 
 def sample_payload() -> dict:
@@ -34,7 +38,7 @@ class TestThingSpeakLive(unittest.TestCase):
         http_patch = patch("cloud.thingspeak_live.urlopen")
         self.http = http_patch.start()
         self.addCleanup(http_patch.stop)
-        model_patch = patch("cloud.thingspeak_live.QueuePredictor")
+        model_patch = patch("cloud.thingspeak_live._create_predictor")
         self.model_class = model_patch.start()
         self.addCleanup(model_patch.stop)
         self.predictor = self.model_class.return_value
@@ -46,6 +50,94 @@ class TestThingSpeakLive(unittest.TestCase):
         self.payload = sample_payload()
         self.response = self.http.return_value.__enter__.return_value
         self.response.read.return_value = json.dumps(self.payload).encode()
+
+    def test_telemetry_only_poll_never_loads_predictor(self) -> None:
+        self.model_class.side_effect = ImportError("ML blocked")
+        result = ThingSpeakLive().poll_telemetry()
+        self.assertEqual(result, parse_telemetry(self.payload))
+        self.assertNotIn("prediction", result)
+        self.model_class.assert_not_called()
+        self.predictor.predict.assert_not_called()
+
+    def test_ai_path_still_requests_lazy_predictor(self) -> None:
+        self.model_class.side_effect = ImportError("ML blocked")
+        bridge = ThingSpeakLive()
+        with self.assertRaisesRegex(ImportError, "ML blocked"):
+            bridge.poll()
+        self.model_class.assert_called_once_with()
+        self.assertEqual(bridge.poll_telemetry(), parse_telemetry(self.payload))
+
+    def test_history_url_public_and_private(self) -> None:
+        self.assertEqual(build_history_url(results=100),
+                         "https://api.thingspeak.com/channels/3506484/feeds.json?results=100")
+        url = build_history_url(99, "dummy +/&=?#", 8000)
+        self.assertEqual(urlsplit(url).path, "/channels/99/feeds.json")
+        self.assertEqual(parse_qs(urlsplit(url).query), {"api_key":["dummy +/&=?#"],"results":["8000"]})
+
+    def test_history_result_validation(self) -> None:
+        for valid in (1, 8000, "1", "8000", "100"):
+            self.assertEqual(validate_results(valid), int(valid))
+        for invalid in (True, False, 0, 8001, -1, 1.5, "1.0", "1e2", "-1", "+1", " 1", "", None):
+            with self.subTest(invalid=invalid), self.assertRaises(ThingSpeakError):
+                build_history_url(results=invalid)
+        self.http.assert_not_called()
+
+    def test_history_parsing_and_flat_schema(self) -> None:
+        record = parse_history({"channel":{"name":"ignored"},"feeds":[self.payload]})[0]
+        self.assertEqual(record, {"entry_id":123,"created_at":self.payload["created_at"],
+                                  **parse_telemetry(self.payload)["telemetry"]})
+        self.assertEqual(record["queue_count"],7)
+        self.assertEqual(record["current_status"],"MEDIUM")
+        self.assertEqual(record["queue_trend"],"RISING")
+
+    def test_history_uses_same_strict_validation(self) -> None:
+        for payload in ({}, {"feeds":None}, {"feeds":{}}, {"feeds":[{**self.payload,"field1":None}]},
+                        {"feeds":[{**self.payload,"field2":"NaN"}]}):
+            with self.subTest(payload=payload), self.assertRaises(ThingSpeakError):
+                parse_history(payload)
+
+    def test_history_sorted_by_timestamp_then_id(self) -> None:
+        later = {**self.payload, "entry_id":124, "created_at":"2026-09-24T12:01:00Z"}
+        self.assertEqual([row["entry_id"] for row in parse_history({"feeds":[later,self.payload]})],[123,124])
+
+    def test_empty_history_is_empty_not_fabricated(self) -> None:
+        self.response.read.return_value=b'{"feeds":[]}'
+        self.assertEqual(fetch_history(results=1000),[])
+
+    def test_history_fetch_environment_timeout_and_no_key_in_records(self) -> None:
+        self.response.read.return_value=json.dumps({"channel":{"secret":"dummy-secret"},
+                                                   "feeds":[{**self.payload,"api_key":"dummy-secret"}]}).encode()
+        with patch.dict("os.environ",{"THINGSPEAK_CHANNEL_ID":"99","THINGSPEAK_READ_API_KEY":"dummy-secret"}):
+            records=fetch_history(results=50,timeout=4)
+        self.http.assert_called_once_with("https://api.thingspeak.com/channels/99/feeds.json?api_key=dummy-secret&results=50",timeout=4)
+        self.assertNotIn("dummy-secret",json.dumps(records))
+        self.assertEqual(len(records),1)
+
+    def test_history_bridge_uses_config_and_never_imports_model(self) -> None:
+        self.response.read.return_value=json.dumps({"feeds":[self.payload]}).encode()
+        self.assertEqual(len(ThingSpeakLive(99,"dummy",3).history(500)),1)
+        self.http.assert_called_once_with("https://api.thingspeak.com/channels/99/feeds.json?api_key=dummy&results=500",timeout=3)
+        self.model_class.assert_not_called()
+
+    def test_history_network_error_is_sanitized(self) -> None:
+        self.http.side_effect=URLError("dummy-secret")
+        with self.assertRaises(ThingSpeakError) as caught:
+            fetch_history(read_api_key="dummy-secret")
+        self.assertNotIn("dummy-secret",str(caught.exception))
+
+    def test_invalid_timestamp_rejected_before_reaching_browser_or_csv(self) -> None:
+        for timestamp in ("dummy-secret", "2026-09-24T12:00:00", "=HYPERLINK(1)", "<script>"):
+            with self.subTest(timestamp=timestamp), self.assertRaises(ThingSpeakError) as caught:
+                parse_telemetry({**self.payload,"created_at":timestamp})
+            self.assertNotIn(timestamp,str(caught.exception))
+
+    def test_prediction_reuses_already_fetched_entry(self) -> None:
+        bridge=ThingSpeakLive()
+        entry=bridge.poll_telemetry()
+        prediction=bridge.predict_telemetry(entry)
+        self.http.assert_called_once()
+        self.assertEqual(prediction,self.prediction)
+        self.predictor.predict.assert_called_once_with(entry["telemetry"])
 
     def test_public_channel_default_url(self) -> None:
         self.assertEqual(build_url(), "https://api.thingspeak.com/channels/3506484/feeds/last.json")
