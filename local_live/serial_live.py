@@ -9,15 +9,29 @@ from datetime import datetime, timezone
 from threading import Event, Lock, Thread
 from typing import Any
 
+from local_live.hardware_data import HardwareTelemetryStore, SessionIdentity
+
 BAUD_RATE = 115200
 FRESH_SECONDS = 5.0
 RETRY_SECONDS = 2.0
-MAX_LINE_BYTES = 512
+MAX_LINE_BYTES = 1024  # Includes the terminating newline on the wire.
 WAITING_MESSAGE = "Waiting for ESP32 USB connection"
 STATUS_CODES = {0: "LOW", 1: "MEDIUM", 2: "HIGH"}
 TREND_CODES = {-1: "FALLING", 0: "STABLE", 1: "RISING"}
 NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 KEYS = {"q", "er", "xr", "ng", "avg", "wait", "status", "trend", "wifi", "cloud"}
+V2_INTEGER_RANGES = {
+    "v": (2, 2), "entry_sensor": (0, 1), "exit_sensor": (0, 1),
+    "accepted_entries": (0, 0xFFFFFFFF), "accepted_exits": (0, 0xFFFFFFFF),
+    "ignored_empty_exits": (0, 0xFFFFFFFF), "wait_source": (0, 1),
+    "wifi_stage": (0, 7), "wifi_reason": (0, 255), "wifi_associated": (0, 1),
+    "rssi": (-127, 0), "wifi_channel": (0, 14), "ssid_visible": (-1, 1),
+    "wifi_auth": (-1, 16),  # ESP32 Arduino 3.3.11 wifi_auth_mode_t, excluding MAX.
+    "ip_ready": (0, 1), "internet": (0, 2), "thingspeak_state": (0, 2),
+    "cloud_age_sec": (-1, 0xFFFFFFFF),
+}
+V2_KEYS = KEYS | set(V2_INTEGER_RANGES) | {"wifi_status", "service_time_min"}
+WIFI_STATUS_CODES = {0, 1, 2, 3, 4, 5, 6, 254, 255}
 
 
 def parse_telemetry_line(line: bytes | str) -> dict | None:
@@ -33,14 +47,19 @@ def parse_telemetry_line(line: bytes | str) -> dict | None:
             line = line.decode("ascii")
         except UnicodeDecodeError:
             raise ValueError("Serial telemetry must be ASCII") from None
+    elif not line.isascii():
+        raise ValueError("Serial telemetry must be ASCII")
     fields = {}
     for item in line.rstrip("\r\n").split("|")[1:]:
         pair = item.split("=")
-        if len(pair) != 2 or pair[0] not in KEYS or pair[0] in fields:
+        if len(pair) != 2 or pair[0] not in V2_KEYS or pair[0] in fields:
             raise ValueError("Malformed serial telemetry fields")
         fields[pair[0]] = pair[1]
-    if set(fields) != KEYS:
-        raise ValueError("Missing serial telemetry fields")
+    expected = V2_KEYS if "v" in fields else KEYS
+    if set(fields) != expected:
+        raise ValueError("Missing or unexpected serial telemetry fields")
+    if "v" in fields and fields["v"] != "2":
+        raise ValueError("Unsupported serial telemetry version")
 
     def integer(key: str) -> int:
         if not re.fullmatch(r"-?[0-9]{1,10}", fields[key]):
@@ -65,7 +84,7 @@ def parse_telemetry_line(line: bytes | str) -> dict | None:
         raise ValueError("Invalid serial status or trend code")
     if wifi not in (0, 1) or cloud not in (0, 1):
         raise ValueError("Serial connectivity flags must be 0 or 1")
-    return {
+    result = {
         "telemetry": {
             "queue_count": queue, "entry_rate_per_min": number("er"),
             "exit_rate_per_min": number("xr"), "net_growth_rate_per_min": number("ng"),
@@ -74,6 +93,22 @@ def parse_telemetry_line(line: bytes | str) -> dict | None:
         },
         "wifi_connected": bool(wifi), "cloud_synced": bool(cloud),
     }
+    if "v" in fields:
+        diagnostics = {}
+        for key, (minimum, maximum) in V2_INTEGER_RANGES.items():
+            value = integer(key)
+            if not minimum <= value <= maximum:
+                raise ValueError(f"Serial {key} is outside its allowed range")
+            diagnostics[key] = value
+        diagnostics["wifi_status"] = integer("wifi_status")
+        if diagnostics["wifi_status"] not in WIFI_STATUS_CODES:
+            raise ValueError("Invalid serial Wi-Fi status")
+        diagnostics["service_time_min"] = number("service_time_min")
+        if diagnostics["service_time_min"] <= 0:
+            raise ValueError("Serial service_time_min must be positive")
+        # Diagnostics never enter the eight-feature predictor input.
+        result["diagnostics"] = diagnostics
+    return result
 
 
 def detect_port(ports=None) -> str | None:
@@ -107,7 +142,7 @@ class SerialLive:
     """One reconnecting reader; HTTP callers only inspect its locked snapshot cache."""
 
     def __init__(self, port: str | None = None, *, serial_factory=None,
-                 port_detector=None, predictor: Any = None) -> None:
+                 port_detector=None, predictor: Any = None, data_store=None) -> None:
         self.port = port if port is not None else os.environ.get("SMART_QUEUE_SERIAL_PORT")
         self._serial_factory = serial_factory or open_serial
         self._port_detector = port_detector or detect_port
@@ -121,9 +156,14 @@ class SerialLive:
         self._predicted_telemetry = None
         self._prediction = None
         self._next_prediction_attempt = 0.0
+        self._data_store = data_store if data_store is not None else HardwareTelemetryStore()
+        self._session_identity = SessionIdentity()
+        self._collection_enabled = False
 
     def start(self) -> None:
         """Idempotent across concurrent browser requests."""
+        self._collection_enabled = True
+        self._data_store.start_sync()
         with self._lifecycle_lock:
             if self._thread is None:
                 self._thread = Thread(target=self._run, name="esp32-serial", daemon=True)
@@ -133,6 +173,19 @@ class SerialLive:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        self._data_store.close()
+
+    def dataset_status(self, *, target: int = 1000) -> dict:
+        """Return progress from actual locally persisted hardware rows."""
+        return self._data_store.status(target=target)
+
+    def local_csv_bytes(self) -> bytes:
+        """Return the locally persisted hardware dataset for offline download."""
+        return self._data_store.export_bytes()
+
+    def local_history(self, *, minutes: int = 60, limit: int = 8000, now=None) -> dict:
+        """Read persisted history without creating rows or contacting any network."""
+        return self._data_store.history(minutes=minutes, limit=limit, now=now)
 
     def _accept_line(self, line: bytes) -> bool:
         try:
@@ -142,6 +195,15 @@ class SerialLive:
         if record is None:
             return False
         record["created_at"] = datetime.now(timezone.utc).isoformat()
+        # Persistence is owned by the serial reader, never by browser polling.
+        # A disk failure must not stop live queue telemetry, but it is exposed in
+        # dataset_status() so the operator can see that collection needs attention.
+        if self._collection_enabled and record.get("diagnostics", {}).get("v") == 2:
+            session_id, sequence = self._session_identity.next()
+            try:
+                self._data_store.append_v2(record, session_id=session_id, sample_sequence=sequence)
+            except Exception:
+                pass
         with self._lock:
             self._latest = record
             self._received = time.monotonic()
@@ -157,13 +219,13 @@ class SerialLive:
             chunk = connection.read(256)
             for byte in chunk:
                 if byte == 10:
-                    if not discarding and self._accept_line(bytes(pending)):
+                    if not discarding and self._accept_line(bytes(pending) + b"\n"):
                         last_valid = time.monotonic()
                     pending.clear()
                     discarding = False
                 elif not discarding:
                     pending.append(byte)
-                    if len(pending) > MAX_LINE_BYTES:
+                    if len(pending) >= MAX_LINE_BYTES:
                         pending.clear()
                         discarding = True
             if time.monotonic() - last_valid > FRESH_SECONDS:

@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import math
 import os
 import re
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from cloud.thingspeak_live import ThingSpeakLive, parse_timestamp, validate_results
+from local_live.hardware_data import queue_events_csv
 from local_live.serial_live import FRESH_SECONDS, WAITING_MESSAGE, SerialLive
 
 HOST = "127.0.0.1"
@@ -25,6 +27,28 @@ CSV_COLUMNS = (
 )
 LABELS = ("LOW", "MEDIUM", "HIGH")
 TRENDS = ("RISING", "STABLE", "FALLING")
+
+
+def validated_prediction(prediction: Any) -> dict | None:
+    """Keep invalid model responses unavailable without hiding valid telemetry."""
+    if not isinstance(prediction, dict):
+        return None
+    if (prediction.get("predicted_status") not in LABELS
+            or type(prediction.get("prediction_horizon_minutes")) is not int
+            or prediction["prediction_horizon_minutes"] != 10):
+        return None
+    probabilities = prediction.get("probabilities")
+    if probabilities is not None:
+        if not isinstance(probabilities, dict) or set(probabilities) != set(LABELS):
+            return None
+        if any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+               for value in probabilities.values()):
+            return None
+        if not math.isclose(sum(probabilities.values()), 1.0, abs_tol=1e-6, rel_tol=1e-6):
+            return None
+        probabilities = {label: float(probabilities[label]) for label in LABELS}
+    return {"predicted_status": prediction["predicted_status"],
+            "prediction_horizon_minutes": 10, "probabilities": probabilities}
 
 
 def utc_now() -> datetime:
@@ -117,16 +141,16 @@ class Dashboard:
                                                or os.environ.get("THINGSPEAK_READ_API_KEY")))
         self._bridge = bridge if bridge is not None else ThingSpeakLive()
         self.ml_disabled = os.environ.get("SMART_QUEUE_DISABLE_ML") == "1"
+        self.target = positive_setting("SMART_QUEUE_COLLECTION_TARGET_COUNT", "1000") or 1000
         try:
             self.channel_id = positive_setting("THINGSPEAK_CHANNEL_ID", "3506484") if self._cloud_available else None
             self.start_id = positive_setting("SMART_QUEUE_COLLECTION_START_ID") if self._cloud_available else None
-            self.target = positive_setting("SMART_QUEUE_COLLECTION_TARGET_COUNT", "1000") if self._cloud_available else 1000
         except ValueError:
             if self.source_mode == "cloud":
                 raise
             # Optional invalid cloud settings cannot disable local USB telemetry.
             self._cloud_available = False
-            self.channel_id, self.start_id, self.target = None, None, 1000
+            self.channel_id, self.start_id = None, None
         self._live_lock, self._history_lock = Lock(), Lock()
         self._next_fetch = 0.0
         self._result = None
@@ -137,6 +161,36 @@ class Dashboard:
     def close(self) -> None:
         """Release the serial reader when the HTTP server stops."""
         self._local.close()
+
+    def _dataset_status(self) -> dict:
+        """Whitelist progress from actual rows stored in the local hardware CSV."""
+        fallback = {
+            "start_id": None, "target": self.target, "collected": None,
+            "remaining": None, "progress_percent": None, "complete": False,
+            "storage_status": "UNAVAILABLE", "google_sheets_status": "UNAVAILABLE",
+            "synced_count": None, "pending_sync": None,
+        }
+        method = getattr(self._local, "dataset_status", None)
+        if not callable(method):
+            return fallback
+        try:
+            raw = method(target=self.target)
+            required = {"target", "collected", "remaining", "progress_percent", "complete",
+                        "storage_status", "google_sheets_status", "synced_count", "pending_sync"}
+            if not isinstance(raw, dict) or not required <= set(raw):
+                return fallback
+            return {"start_id": None, **{key: raw[key] for key in required}}
+        except Exception:
+            return fallback
+
+    def _local_csv_bytes(self) -> bytes:
+        method = getattr(self._local, "local_csv_bytes", None)
+        if not callable(method):
+            raise RuntimeError("Local dataset download is unavailable")
+        body = method()
+        if not isinstance(body, (bytes, bytearray)):
+            raise RuntimeError("Local dataset download is unavailable")
+        return bytes(body)
 
     def live(self) -> tuple[int, dict]:
         """Prefer fresh USB data; cloud fallback never gates local processing."""
@@ -152,7 +206,7 @@ class Dashboard:
         payload.update({
             "data_source": "THINGSPEAK", "esp32_connected": False,
             # Cloud fields do not report the device's current Wi-Fi status.
-            "wifi_connected": None, "cloud_synced": payload["ok"],
+            "wifi_connected": None, "cloud_synced": None,
             "freshness_seconds": 60, "source_mode": self.source_mode,
         })
         if self.source_mode == "auto":
@@ -160,15 +214,9 @@ class Dashboard:
         return status, payload
 
     def _local_response(self, result: dict) -> tuple[int, dict]:
-        ok = result["ok"]
-        prediction = result.get("prediction") if ok else None
-        if prediction is not None:
-            prediction = {
-                "predicted_status": prediction["predicted_status"],
-                "prediction_horizon_minutes": prediction["prediction_horizon_minutes"],
-                "probabilities": {label: prediction["probabilities"][label] for label in LABELS}
-                if prediction["probabilities"] is not None else None,
-            }
+        age = result.get("age_seconds")
+        ok = result["ok"] and type(age) in (int, float) and 0 <= age <= FRESH_SECONDS
+        prediction = validated_prediction(result.get("prediction")) if ok else None
         telemetry = result.get("telemetry")
         payload = {
             "ok": ok, "cloud_status": "LIVE" if ok else "OFFLINE",
@@ -182,9 +230,15 @@ class Dashboard:
             "created_at": result.get("created_at"), "entry_id": None, "channel_id": self.channel_id,
             "telemetry": {key: telemetry[key] for key in CSV_COLUMNS[2:]} if telemetry else None,
             "prediction": prediction, "ml_disabled": self.ml_disabled,
+            "diagnostics": {key: telemetry_value for key, telemetry_value in
+                            (result.get("diagnostics") or {}).items()
+                            if key in ("entry_sensor", "exit_sensor", "accepted_entries",
+                                       "accepted_exits", "ignored_empty_exits", "wait_source",
+                                       "service_time_min", "wifi_stage", "wifi_reason",
+                                       "rssi", "ip_ready", "cloud_age_sec", "thingspeak_state")} if ok else None,
             "ai_status": "ACTIVE" if prediction is not None else "TEMPORARILY UNAVAILABLE",
-            # USB protocol contains no cloud entry ID: never invent collection progress.
-            "collection": collection_progress(None, self.start_id, self.target),
+            # Progress is based on rows physically persisted in the local CSV.
+            "collection": self._dataset_status(),
             "server_time": utc_now().isoformat(), "refresh_seconds": 2,
             "error": None if ok else WAITING_MESSAGE,
         }
@@ -203,18 +257,11 @@ class Dashboard:
                     self._result, self._fetch_ok = result, True
                 except Exception:
                     self._fetch_ok = False
-                if self._fetch_ok and not self.ml_disabled:
+                if (self._fetch_ok and not self.ml_disabled
+                        and freshness(self._result.get("created_at"), True)[0] == "LIVE"):
                     try:
-                        prediction = self._bridge.predict_telemetry(self._result)
-                        if prediction["predicted_status"] not in LABELS:
-                            raise ValueError("Invalid prediction")
-                        probabilities = prediction["probabilities"]
-                        self._prediction = {
-                            "predicted_status": prediction["predicted_status"],
-                            "prediction_horizon_minutes": 10,
-                            "probabilities": {label: float(probabilities[label]) for label in LABELS}
-                            if probabilities is not None else None,
-                        }
+                        self._prediction = validated_prediction(
+                            self._bridge.predict_telemetry(self._result))
                     except Exception:
                         # A blocked model never takes working cloud telemetry offline.
                         self._prediction = None
@@ -226,14 +273,29 @@ class Dashboard:
                 "thingspeak_status": "CONNECTED" if self._fetch_ok else "DISCONNECTED",
                 "telemetry_age_seconds": age, "channel_id": self.channel_id,
                 "entry_id": result.get("entry_id"), "created_at": result.get("created_at"),
-                "telemetry": result.get("telemetry"), "prediction": self._prediction,
+                "telemetry": result.get("telemetry"),
+                "prediction": self._prediction if state == "LIVE" else None,
                 "ml_disabled": self.ml_disabled,
-                "ai_status": "ACTIVE" if self._prediction is not None and self._fetch_ok else "TEMPORARILY UNAVAILABLE",
-                "collection": collection_progress(result.get("entry_id"), self.start_id, self.target),
+                "ai_status": "ACTIVE" if self._prediction is not None and state == "LIVE" else "TEMPORARILY UNAVAILABLE",
+                "collection": self._dataset_status(),
                 "server_time": utc_now().isoformat(), "refresh_seconds": REFRESH_SECONDS,
                 "error": None if self._fetch_ok else "Live cloud refresh failed. Retaining the last successful reading; retrying next cycle.",
             }
             return (200 if self._fetch_ok else 503), payload
+
+    def local_history(self, count: int, minutes: int) -> tuple[int, dict]:
+        try:
+            result = self._local.local_history(minutes=minutes, limit=count, now=utc_now())
+            records = result["records"]
+            if not isinstance(records, list):
+                raise ValueError("Invalid history response")
+            return 200, {"ok": True, "source": "LOCAL CSV", "requested": count,
+                         "range_minutes": minutes, "loaded": len(records), "records": records,
+                         "summary": summarize_history(records), "loaded_at": utc_now().isoformat(),
+                         "truncated": result["truncated"], "matching_records": result["matching_records"],
+                         "invalid_rows": result["invalid_rows"]}
+        except Exception:
+            return 503, {"ok": False, "error": "Local CSV history is unavailable. Check local storage status."}
 
     def history(self, count: int) -> tuple[int, dict]:
         if not self._cloud_available:
@@ -260,18 +322,37 @@ class Dashboard:
     def response(self, path: str) -> tuple[int, str, bytes]:
         try:
             url = urlsplit(path)
-            if url.path == "/":
+            if url.path in ("/", "/admin"):
                 return 200, "text/html; charset=utf-8", render_dashboard(self.ml_disabled).encode("utf-8")
+            if url.path == "/audience":
+                return 200, "text/html; charset=utf-8", render_audience().encode("utf-8")
             if url.path == "/health":
                 return 200, "text/plain; charset=utf-8", b"OK\n"
             if url.path == "/api/live":
                 return json_response(*self.live())
+            if url.path == "/download-events.csv":
+                try:
+                    body = queue_events_csv(self._local_csv_bytes())
+                    return 200, "text/csv; charset=utf-8", body
+                except Exception:
+                    return json_response(503, {"ok": False, "error": "Queue events export unavailable. Check the local hardware CSV."})
+            if url.path == "/download-local.csv":
+                return 200, "text/csv; charset=utf-8", self._local_csv_bytes()
             if url.path in ("/api/history", "/download.csv"):
                 query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
-                if set(query) - {"results"} or len(query.get("results", ["100"])) != 1:
+                allowed = {"results", "minutes", "source"} if url.path == "/api/history" else {"results"}
+                if set(query) - allowed or any(len(value) != 1 for value in query.values()):
                     raise ValueError("Invalid query")
                 count = validate_results(query.get("results", ["100"])[0])
+                source = query.get("source", ["local" if self.source_mode == "local" else "cloud"])[0]
+                minutes_text = query.get("minutes", ["60"])[0]
+                if source not in ("local", "cloud") or minutes_text not in ("0", "15", "60", "240", "1440"):
+                    raise ValueError("Invalid query")
+                if url.path == "/api/history" and source == "local":
+                    return json_response(*self.local_history(count, int(minutes_text)))
                 status, payload = self.history(count)
+                if status == 200:
+                    payload = {**payload, "source": "THINGSPEAK"}
                 if url.path == "/download.csv" and status == 200:
                     return 200, "text/csv; charset=utf-8", csv_bytes(payload["records"])
                 return json_response(status, payload)
@@ -292,7 +373,10 @@ def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             if status == 200 and content_type.startswith("text/csv"):
-                filename = f"smart_queue_hardware_telemetry_{utc_now().date().isoformat()}.csv"
+                route = urlsplit(self.path).path
+                prefix = "smart_queue_real_hardware" if route == "/download-local.csv" else "smart_queue_hardware"
+                filename = (f"smart_queue_events_{utc_now().date().isoformat()}.csv" if route == "/download-events.csv"
+                            else f"{prefix}_telemetry_{utc_now().date().isoformat()}.csv")
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
             try:
@@ -337,7 +421,7 @@ h3{font-size:15px;margin:0 0 12px}
 p{margin:8px 0}
 .muted,small,dt{color:var(--muted)}
 .tag{border:1px solid var(--edge);border-radius:24px;padding:8px 16px;white-space:nowrap;font-size:12px;color:var(--muted)}
-.statusbar{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--edge);border-radius:14px;background:#0f1c2d;overflow:hidden;margin-bottom:16px}
+.statusbar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--edge);border-radius:14px;background:#0f1c2d;overflow:hidden;margin-bottom:16px}
 .status-item{padding:10px 14px;border-right:1px solid var(--edge);font-size:13px}
 .status-item:last-child{border:0}
 .status-item small{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px}
@@ -412,6 +496,14 @@ tbody tr:hover{background:#1d3048}
 .export .actions{gap:6px;margin:10px 0 6px}
 details summary{cursor:pointer;font-size:12px;font-weight:750;letter-spacing:.08em}
 details ul{padding-left:20px;color:var(--muted)}
+ .role-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 18px;font-size:13px}
+.role-link{color:var(--muted);text-decoration:none;border:1px solid var(--edge);border-radius:10px;padding:10px 14px}
+.role-link.selected{color:var(--green);background:#13352f;border-color:#2b7360}
+.role-link:hover{color:var(--text)}
+.role-nav small{margin-left:auto}
+.action-panel{margin:12px 0;background:#162d37;border-color:#315f68}
+.action-panel strong{display:block;margin:7px 0;font-size:19px}
+.storage-note{font-size:11px;margin:5px 0 0}
 footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted);padding:26px 0}
 dl{margin:0}
 .collection{margin-top:0;padding:12px 16px}
@@ -464,16 +556,17 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Smart Queue AIoT Control Center</title><style>__STYLE__</style></head>
 <body><main>
+<nav class="role-nav" aria-label="Dashboard views"><a class="role-link selected" aria-current="page" href="/admin">Admin dashboard</a><a class="role-link" href="/audience">Audience display ↗</a><small>Local demo · No sign-in protection</small></nav>
 <header><div><div class="eyebrow">SMART QUEUE · LIVE AIoT SYSTEM</div><h1>Smart Queue AIoT Control Center</h1>
 <p class="muted">Real-time hardware telemetry and congestion intelligence</p></div></header>
 <section class="statusbar" aria-label="Live system status">
 <div class="status-item"><small>Telemetry</small><span id="cloud-state" class="badge neutral">CONNECTING</span></div>
-<div class="status-item"><small>ThingSpeak</small><strong id="thingspeak-state">CHECKING</strong></div>
+<div class="status-item"><small id="thingspeak-label">ThingSpeak link</small><strong id="thingspeak-state">CHECKING</strong></div>
 <div class="status-item"><small>Last update age</small><strong id="telemetry-age">Unknown</strong></div>
-<div class="status-item"><small>Latest Entry ID</small><strong id="entry-id">—</strong></div><div class="status-item"><small>Collection progress</small><strong id="collection-summary">—</strong></div></section>
+</section>
 <div class="connectivity" aria-label="Connectivity">
-<span>DATA SOURCE: <strong id="data-source">WAITING</strong></span><span>ESP32: <strong id="esp32-state">WAITING</strong></span>
-<span>Wi-Fi: <strong id="wifi-state">UNKNOWN</strong></span><span>ThingSpeak Sync: <strong id="sync-state">UNKNOWN</strong></span></div>
+<span>DATA SOURCE: <strong id="data-source">WAITING</strong></span><span>Local USB: <strong id="esp32-state">WAITING</strong></span>
+<span>ESP32 Wi-Fi: <strong id="wifi-state">UNKNOWN</strong></span><span><span id="sync-label">ESP32 ThingSpeak upload:</span> <strong id="sync-state">UNKNOWN</strong></span></div>
 <div class="toolbar"><span class="muted" id="countdown" aria-live="polite">Connecting to live telemetry…</span><div class="actions"><button id="refresh-live" class="primary">Refresh Now</button><button id="pause-live">Pause Live Updates</button></div></div>
 <div id="live-error" class="note error" role="status" hidden></div>
 <noscript><p class="note">Enable JavaScript to load live telemetry, history, and charts. No sample data is displayed.</p></noscript>
@@ -482,41 +575,45 @@ PAGE = r"""<!doctype html>
 <div class="card"><div class="label">Estimated Wait</div><div class="value" id="estimated_wait_min">—</div><small>minutes</small></div>
 <div class="card"><div class="label">Current Status</div><div class="value"><span id="current_status" class="badge neutral">UNKNOWN</span></div><small>current congestion level</small></div>
 <div class="card"><div class="label">Queue Trend</div><div class="value" style="font-size:22px" id="queue_trend">—</div><small>recent direction</small></div></section>
+<section class="panel action-panel" aria-label="Staff action recommendation"><div class="eyebrow">STAFF ACTION · RULE-BASED</div><strong id="staff-action">Waiting for current queue data</strong><p id="staff-explanation" class="muted">Recommendations depend on fresh telemetry, not a separate ML model.</p></section>
+<section class="panel" aria-label="Local recording and Google synchronization">
+<div class="collection-line"><span>LOCAL DATASET: <strong id="collected">&mdash;</strong> readings</span><span>GOOGLE SHEETS: <strong id="google-sheets-state">CHECKING</strong></span><span>PENDING SYNC: <strong id="pending-sync">&mdash;</strong></span></div>
+<p class="muted storage-note" id="storage-note">Checking local recording status...</p></section>
+<div class="grid two-cols"><section class="panel" aria-label="AI prediction">
+<div id="ai-unavailable" __AI_HIDDEN__><div class="eyebrow ai-title">AI Congestion Forecast</div><p>Forecast temporarily unavailable</p><p class="muted">Live IoT telemetry remains active</p></div>
+<div id="ai-waiting" __WAIT_HIDDEN__><div class="eyebrow ai-title">AI Congestion Forecast</div><p class="muted">Waiting for a forecast from the saved model.</p></div>
+<div id="ai-active" hidden><div class="eyebrow ai-title">AI Congestion Prediction - Next 10 Minutes</div><div class="forecast">Predicted: <span id="predicted-status" class="badge neutral">—</span></div><div class="probabilities"><div>LOW<strong id="prob-low">—</strong></div><div>MEDIUM<strong id="prob-medium">—</strong></div><div>HIGH<strong id="prob-high">—</strong></div></div><small>Synthetic-trained model probabilities are estimates, not verified real-world accuracy. Training feature ranges are unavailable; out-of-range reliability is not assessed. Input timestamp is in Technical Details.</small></div></section>
+
+<section class="panel export"><div class="eyebrow">REAL DATA EXPORT</div><div class="actions"><a class="button primary" href="/download-events.csv">Download Queue Events CSV</a></div><small>Accepted counter increases only, with observed snapshot values and PC local time. Each increased counter produces one row per reading, including batched events; within-reading event order is unknown. Works offline.</small></section></div>
+
+<section class="panel history-workspace" id="cloud-history-workspace" aria-label="Recorded queue history"><div class="section-head"><div><h2 id="history-title">Recorded queue activity</h2></div><div class="actions"><label id="history-range-label" for="history-range" class="muted">Time range</label><select id="history-range"><option value="15">Last 15 minutes</option><option value="60" selected>Last hour</option><option value="240">Last 4 hours</option><option value="1440">Last 24 hours</option><option value="0">All recorded time</option></select><label id="history-size-label" for="history-size" class="muted">Cloud records</label><select id="history-size"><option value="50">Last 50</option><option value="100" selected>Last 100</option><option value="250">Last 250</option><option value="500">Last 500</option><option value="1000">Last 1000</option></select><button id="refresh-history">Refresh History</button></div></div><p id="history-state" class="muted" role="status">History has not loaded yet.</p>
+<div class="chart-tabs" role="tablist" aria-label="History charts">
+<button id="queue-tab" role="tab" aria-controls="queue-panel" aria-selected="true">Queue</button>
+<button id="wait-tab" role="tab" aria-controls="wait-panel" aria-selected="false" tabindex="-1">Wait Time</button>
+<button id="rate-tab" role="tab" aria-controls="rate-panel" aria-selected="false" tabindex="-1">Entry vs Exit</button>
+<button id="status-tab" role="tab" aria-controls="status-panel" aria-selected="false" tabindex="-1">Congestion History</button></div>
+<div id="queue-panel" role="tabpanel" aria-labelledby="queue-tab"><div class="legend"><span style="--series:var(--green)">LOW ≤ 3</span><span style="--series:var(--amber)">MEDIUM 4–8</span><span style="--series:var(--red)">HIGH ≥ 9</span></div><div class="chart-box"><canvas id="queue-chart" tabindex="0" aria-label="Queue count history chart"></canvas><div class="tooltip" hidden></div></div></div>
+<div id="wait-panel" role="tabpanel" aria-labelledby="wait-tab" hidden><div class="legend"><span>Estimated wait · minutes</span></div><div class="chart-box"><canvas id="wait-chart" tabindex="0" aria-label="Estimated wait history chart"></canvas><div class="tooltip" hidden></div></div></div>
+<div id="rate-panel" role="tabpanel" aria-labelledby="rate-tab" hidden><div class="legend"><span style="--series:var(--green)">Entry rate</span><span style="--series:var(--amber)">Exit rate</span></div><div class="chart-box"><canvas id="rate-chart" tabindex="0" aria-label="Entry and exit rates history chart"></canvas><div class="tooltip" hidden></div></div></div>
+<div id="status-panel" role="tabpanel" aria-labelledby="status-tab" hidden><div class="legend"><span>Actual observations in the loaded history</span></div><div class="chart-box"><canvas id="status-chart" tabindex="0" aria-label="Congestion status over time"></canvas><div class="tooltip" hidden></div></div></div></section>
+<details class="panel technical" id="technical-details"><summary>Technical Details</summary>
+<section class="panel export"><div class="actions"><a class="button" href="/download-local.csv">Download Raw Hardware CSV</a></div><small>Complete stored readings with current Google sync flags. The original raw CSV is never changed by either export.</small></section>
+<section class="panel"><h3>DATASET EVIDENCE</h3><p>Persisted USB samples: <strong id="collection-summary">&mdash;</strong> &middot; Google acknowledged: <strong id="synced-count">&mdash;</strong></p><p id="collection-start">Raw readings remain in the append-only CSV.</p><p>Latest cloud entry: <span id="entry-id">&mdash;</span></p></section>
+<div class="metadata"><span>Channel: <span id="channel">—</span></span><span><span id="timestamp-label">Telemetry UTC:</span> <time id="cloud-utc">—</time></span><span>Local time: <time id="cloud-local">—</time></span><span id="updated-age">Awaiting telemetry</span></div>
 <section class="grid kpis secondary" aria-label="Queue rates">
 <div class="card"><div class="label">Entry Rate</div><div class="value" id="entry_rate_per_min">—</div><small>people / min</small></div>
 <div class="card"><div class="label">Exit Rate</div><div class="value" id="exit_rate_per_min">—</div><small>people / min</small></div>
 <div class="card"><div class="label">Net Growth</div><div class="value" id="net_growth_rate_per_min">—</div><small>people / min</small></div>
 <div class="card"><div class="label">Rolling Average Queue</div><div class="value" id="rolling_avg_queue">—</div><small>people</small></div></section>
-<section class="panel collection" aria-label="Real hardware dataset">
-<div class="collection-line"><span class="eyebrow">REAL HARDWARE DATASET</span><span><strong id="collected">—</strong> / <span id="target">—</span> readings</span><span><strong id="progress-percent">—</strong> complete</span><span><strong id="remaining">—</strong> remaining</span></div>
-<small>Cloud entry IDs only; unavailable for USB readings.</small>
-<progress id="collection-progress" value="0" max="100" aria-label="Hardware collection progress"></progress><p class="success" id="collection-complete" hidden></p></section>
-<div class="metadata"><span>Channel: <span id="channel">—</span></span><span><span id="timestamp-label">Telemetry UTC:</span> <time id="cloud-utc">—</time></span><span>Local time: <time id="cloud-local">—</time></span><span id="updated-age">Awaiting telemetry</span></div>
-<div class="grid two-cols"><section class="panel" aria-label="AI prediction">
-<div id="ai-unavailable" __AI_HIDDEN__><div class="eyebrow ai-title">AI Congestion Forecast</div><p>Temporarily unavailable on this Windows PC</p><p class="muted">Live IoT telemetry remains active</p></div>
-<div id="ai-waiting" __WAIT_HIDDEN__><div class="eyebrow ai-title">AI Congestion Forecast</div><p class="muted">Waiting for a forecast from the saved model.</p></div>
-<div id="ai-active" hidden><div class="eyebrow ai-title">AI Congestion Prediction - Next 10 Minutes</div><div class="forecast">Predicted: <span id="predicted-status" class="badge neutral">—</span></div><div class="probabilities"><div>LOW<strong id="prob-low">—</strong></div><div>MEDIUM<strong id="prob-medium">—</strong></div><div>HIGH<strong id="prob-high">—</strong></div></div><small>Forecast is based on the telemetry timestamp shown above.</small></div></section>
-
-<section class="panel export"><div class="eyebrow">REAL CLOUD DATA EXPORT</div><div class="actions"><a class="button" href="/download.csv?results=100">Download Latest 100 CSV</a><a class="button" href="/download.csv?results=500">Download Latest 500 CSV</a><a class="button" href="/download.csv?results=1000">Download Latest 1000 CSV</a></div><small>Exports real ThingSpeak hardware telemetry.</small></section></div>
-
-<section class="panel history-workspace" aria-label="Cloud history"><div class="section-head"><div><h2>Cloud History</h2></div><div class="actions"><label for="history-size" class="muted">Range</label><select id="history-size"><option value="50">Last 50</option><option value="100" selected>Last 100</option><option value="250">Last 250</option><option value="500">Last 500</option><option value="1000">Last 1000</option></select><button id="refresh-history">Refresh History</button></div></div><p id="history-state" class="muted" role="status">History has not loaded yet.</p>
-<div class="chart-tabs" role="tablist" aria-label="History charts">
-<button id="queue-tab" role="tab" aria-controls="queue-panel" aria-selected="true">Queue</button>
-<button id="wait-tab" role="tab" aria-controls="wait-panel" aria-selected="false" tabindex="-1">Wait Time</button>
-<button id="rate-tab" role="tab" aria-controls="rate-panel" aria-selected="false" tabindex="-1">Entry vs Exit</button>
-<button id="status-tab" role="tab" aria-controls="status-panel" aria-selected="false" tabindex="-1">Status Distribution</button></div>
-<div id="queue-panel" role="tabpanel" aria-labelledby="queue-tab"><div class="legend"><span style="--series:var(--green)">LOW ≤ 3</span><span style="--series:var(--amber)">MEDIUM 4–8</span><span style="--series:var(--red)">HIGH ≥ 9</span></div><div class="chart-box"><canvas id="queue-chart" tabindex="0" aria-label="Queue count history chart"></canvas><div class="tooltip" hidden></div></div></div>
-<div id="wait-panel" role="tabpanel" aria-labelledby="wait-tab" hidden><div class="legend"><span>Estimated wait · minutes</span></div><div class="chart-box"><canvas id="wait-chart" tabindex="0" aria-label="Estimated wait history chart"></canvas><div class="tooltip" hidden></div></div></div>
-<div id="rate-panel" role="tabpanel" aria-labelledby="rate-tab" hidden><div class="legend"><span style="--series:var(--green)">Entry rate</span><span style="--series:var(--amber)">Exit rate</span></div><div class="chart-box"><canvas id="rate-chart" tabindex="0" aria-label="Entry and exit rates history chart"></canvas><div class="tooltip" hidden></div></div></div>
-<div id="status-panel" role="tabpanel" aria-labelledby="status-tab" hidden><div class="legend"><span>Actual observations in the loaded history</span></div><div class="chart-box"><canvas id="status-chart" tabindex="0" aria-label="LOW MEDIUM HIGH observation counts"></canvas><div class="tooltip" hidden></div></div></div></section>
-<section class="panel"><div class="section-head"><div><h2>Recent Cloud Records</h2></div><div class="actions"><label for="table-size" class="muted">Show</label><select id="table-size"><option>10</option><option>25</option><option>50</option></select></div></div><div class="table-wrap"><table><thead><tr><th>Entry ID</th><th>Local Time</th><th>Queue</th><th>Entry Rate</th><th>Exit Rate</th><th>Net Growth</th><th>Wait</th><th>Status</th><th>Trend</th></tr></thead><tbody id="recent-records"><tr><td colspan="9">No records loaded.</td></tr></tbody></table></div></section>
-<details class="panel technical" id="technical-details"><summary>Technical Details</summary><p class="muted" id="collection-start">Collection start not configured</p>
+<section class="panel" id="recent-cloud-workspace"><div class="section-head"><div><h2 id="recent-title">Recent observations</h2></div><div class="actions"><label for="table-size" class="muted">Show</label><select id="table-size"><option>10</option><option>25</option><option>50</option></select></div></div><div class="table-wrap"><table><thead><tr><th>Sample</th><th>Local Time</th><th>Queue</th><th>Entry Rate</th><th>Exit Rate</th><th>Net Growth</th><th>Wait</th><th>Status</th><th>Trend</th></tr></thead><tbody id="recent-records"><tr><td colspan="9">No records loaded.</td></tr></tbody></table></div></section>
+<section class="panel" id="cloud-exports"><div class="eyebrow" style="margin-top:18px">REAL CLOUD DATA EXPORT</div><div class="actions"><a class="button" href="/download.csv?results=100">Download Latest 100 CSV</a><a class="button" href="/download.csv?results=500">Download Latest 500 CSV</a><a class="button" href="/download.csv?results=1000">Download Latest 1000 CSV</a></div><small>Exports real ThingSpeak hardware telemetry. Separate from the local USB dataset.</small></section>
+<section class="panel"><h3>DEVICE DIAGNOSTICS (USB V2)</h3><dl class="evidence diagnostics"><div><dt>Entry beam</dt><dd id="entry-beam">UNKNOWN</dd></div><div><dt>Exit beam</dt><dd id="exit-beam">UNKNOWN</dd></div><div><dt>Accepted entries / exits</dt><dd id="accepted-events">—</dd></div><div><dt>Ignored exit at empty queue</dt><dd id="ignored-exits">—</dd></div><div><dt>Wait basis</dt><dd id="wait-basis">—</dd></div><div><dt>ESP32 Wi-Fi stage / reason</dt><dd id="wifi-diagnostics">—</dd></div></dl><p class="muted">Diagnostics are available only with fresh V2 USB telemetry. Counters reset on ESP32 reboot.</p></section>
 <section class="panel"><h3>HOW THE SYSTEM IS THINKING</h3><p class="eyebrow" style="margin-top:18px">Current telemetry interpretation</p><ul id="interpretation"><li>Waiting for real telemetry.</li></ul><small>Rule-based descriptions of current conditions, not AI predictions.</small></section>
 <section class="panel"><div class="eyebrow">SESSION ANALYTICS</div><h2>Facts from the loaded records</h2><div id="session-stats" class="grid stats"></div><div class="distributions"><div><h3>Status distribution</h3><div id="status-distribution">—</div></div><div><h3>Trend distribution</h3><div id="trend-distribution">—</div></div></div></section>
 <section class="panel"><div class="eyebrow">PHASE-2 VERIFICATION</div><h2>Evidence, at a glance.</h2><dl class="evidence"><div><dt>Real ESP32 telemetry</dt><dd id="evidence-hardware">UNKNOWN</dd></div><div><dt>ThingSpeak cloud storage</dt><dd id="evidence-cloud">UNKNOWN</dd></div><div><dt>Latest ThingSpeak Entry ID</dt><dd id="evidence-entry">—</dd></div><div><dt>Hardware readings this collection</dt><dd id="evidence-readings">—</dd></div><div><dt>Dashboard live sync</dt><dd id="evidence-sync">UNKNOWN</dd></div><div><dt>AI prediction</dt><dd id="evidence-ai">__AI_STATE__</dd></div></dl><small>Activity indicators reflect the observed cloud response and telemetry freshness.</small></section>
-<section class="panel"><div class="eyebrow">SYSTEM ARCHITECTURE</div><div class="flow"><span>IR Sensors</span><b>→</b><span>ESP32 Edge Processing</span><b>→</b><span>Wi-Fi</span><b>→</b><span>ThingSpeak Cloud<small id="arch-cloud">UNKNOWN</small></span><b>→</b><span>Analytics</span><b>→</b><span>AI Prediction<small id="arch-ai">__AI_STATE__</small></span><b>→</b><span>Dashboard</span></div></section>
+<section class="panel"><div class="eyebrow">SYSTEM ARCHITECTURE</div><div class="flow"><span>IR Sensors</span><b>→</b><span>ESP32 Edge Processing</span><b>→</b><span>Local USB / Wi-Fi</span><b>→</b><span>Local CSV / optional cloud<small id="arch-cloud">UNKNOWN</small></span><b>→</b><span>Analytics</span><b>→</b><span>AI Prediction<small id="arch-ai">__AI_STATE__</small></span><b>→</b><span>Dashboard</span></div></section>
 <button id="download-loaded" disabled>Download Loaded History CSV</button></details>
-<footer><span>SMART QUEUE / REAL HARDWARE · REAL CLOUD RECORDS</span><span>Last dashboard refresh: <time id="dashboard-refreshed">—</time></span></footer>
+<footer><span>SMART QUEUE / REAL HARDWARE · LOCAL RECORDING</span><span>Last dashboard refresh: <time id="dashboard-refreshed">—</time></span></footer>
 </main><script>__SCRIPT__</script></body></html>"""
 
 SCRIPT = r"""
@@ -529,8 +626,9 @@ const REFRESH_MS = 20000;
 let refreshMs=REFRESH_MS;
 let paused=false, liveBusy=false, nextRefresh=performance.now()+refreshMs;
 let lastLive=null, receivedAt=0, transportOK=false, historyRows=[], historySummary=null, historyRequest=0;
+let historySource=null, historyBusy=false, lastHistoryRefresh=-Infinity;
 const fmt = (value,digits=2) => value === null || value === undefined ? '—' : Number(value).toFixed(digits);
-const growth = value => Number(value) === 0 ? '0.00' : (Number(value)>0?'+':'')+fmt(value);
+const growth = value => value==null?'Unavailable':Number(value) === 0 ? '0.00' : (Number(value)>0?'+':'')+fmt(value);
 function text(id,value){const el=$(id);const next=String(value ?? '—');if(el.textContent!==next){el.textContent=next;}}
 function badge(id,label){const el=$(id);el.textContent=label;el.className='badge '+(labels.includes(label)?label.toLowerCase():'neutral');}
 function element(tag,value,css=''){const el=document.createElement(tag);el.textContent=value;el.className=css;return el;}
@@ -538,23 +636,55 @@ async function getJSON(url){const controller=new AbortController();const timer=s
 function updateFreshness(){
  const age=lastLive?.telemetry_age_seconds;
  const seconds=age===null||age===undefined?null:age+(performance.now()-receivedAt)/1000;
- const state=!transportOK?'OFFLINE':seconds!==null&&seconds<=(lastLive?.freshness_seconds??60)?'LIVE':'STALE';
+ const state=!transportOK?'OFFLINE':seconds!==null&&Number.isFinite(seconds)&&seconds>=0&&seconds<=(lastLive?.freshness_seconds??60)?'LIVE':'STALE';
  $('cloud-state').textContent=state;$('cloud-state').className='badge '+state.toLowerCase();
- text('thingspeak-state',transportOK?(lastLive?.thingspeak_status??'DISCONNECTED'):'DISCONNECTED');
+ const src=lastLive?.data_source;
+ const localSrc=src==='LOCAL USB';
+ text('thingspeak-label',localSrc?'ESP32 ThingSpeak upload':'ThingSpeak data read');
+ text('thingspeak-state',state!=='LIVE'?'UNKNOWN':localSrc?(lastLive?.cloud_synced?'RECENT SUCCESS':'NOT CONFIRMED'):(lastLive?.thingspeak_status??'UNKNOWN'));
  const local=lastLive?.data_source==='LOCAL USB';
  const fresh=state==='LIVE';
  text('data-source',lastLive?.data_source??'WAITING');
- text('esp32-state',fresh&&lastLive?.esp32_connected?'CONNECTED':'WAITING');
+ text('esp32-state',local?(fresh&&lastLive?.esp32_connected?'CONNECTED':'WAITING'):'NOT VERIFIED');
  text('wifi-state',!fresh||lastLive?.wifi_connected==null?'UNKNOWN':lastLive.wifi_connected?'ONLINE':'OFFLINE');
- text('sync-state',!fresh?'OFFLINE':local?(lastLive.wifi_connected&&lastLive.cloud_synced?'ONLINE':'OFFLINE'):(transportOK?'ONLINE':'OFFLINE'));
+ text('sync-state',!fresh?'UNKNOWN':local?(lastLive.cloud_synced?'RECENT SUCCESS':'NOT CONFIRMED'):'NOT VERIFIED');
+ text('sync-label','ESP32 ThingSpeak upload:');
  text('telemetry-age',seconds===null?'Unknown':Math.floor(seconds)+' sec ago');
  text('updated-age',seconds===null?'Timestamp unavailable':'Updated '+Math.floor(seconds)+' seconds ago');
  text('evidence-hardware',state==='LIVE'?'ACTIVE':state==='STALE'?'STALE':'UNKNOWN');
- text('evidence-cloud',$('sync-state').textContent==='ONLINE'?'ACTIVE':'UNKNOWN');text('arch-cloud',$('sync-state').textContent);
+ text('evidence-cloud',$('sync-state').textContent==='RECENT SUCCESS'?'ACTIVE':'UNKNOWN');text('arch-cloud',$('sync-state').textContent);
  text('evidence-sync',paused?'PAUSED':state==='LIVE'?'ACTIVE':state);
+ if(state!=='LIVE'){for(const field of ['queue_count','estimated_wait_min','entry_rate_per_min','exit_rate_per_min','rolling_avg_queue','net_growth_rate_per_min','queue_trend'])text(field,'Unavailable');badge('current_status','UNKNOWN');$('interpretation').replaceChildren(element('li','Current telemetry unavailable.'));updateAI(null);updateStaffAction(null);updateDiagnostics(null);text('updated-age',seconds===null?'Timestamp unavailable':'Last known reading: '+Math.floor(seconds)+' seconds old');}
+}
+function updateStaffAction(data){
+ const fresh=data?.ok===true&&data?.cloud_status==='LIVE'&&data?.telemetry;
+ if(!fresh){text('staff-action','Waiting for fresh telemetry');text('staff-explanation','No staffing decision is made from stale or missing queue data.');return;}
+ const t=data.telemetry,p=data.prediction?.predicted_status;
+ let action='Maintain current service arrangement';
+ let reason='Current queue is manageable; keep monitoring.';
+ if(t.current_status==='HIGH'){
+   action='High queue: consider additional service capacity';
+   reason='Current queue is HIGH. This is an advisory, not an automatic counter control.';
+ }else if(p==='HIGH'){
+   action='Prepare an additional service counter';
+   reason='Model forecasts HIGH congestion in roughly 10 minutes. Review staffing availability.';
+ }else if((p==='MEDIUM'||t.current_status==='MEDIUM')&&t.queue_trend==='RISING'){
+   action='Prepare for a busier period';
+   reason='Medium congestion and a rising queue suggest watching the entry and exit rates.';
+ }
+ text('staff-action',action);text('staff-explanation',reason);
+}
+function updateDiagnostics(data){
+ const d=data?.ok&&data?.data_source==='LOCAL USB'?data?.diagnostics:null;
+ const beam=value=>value===1?'DETECTED':value===0?'CLEAR':'UNKNOWN';
+ text('entry-beam',beam(d?.entry_sensor));text('exit-beam',beam(d?.exit_sensor));
+ text('accepted-events',d?String(d.accepted_entries)+' / '+String(d.accepted_exits):'—');
+ text('ignored-exits',d?d.ignored_empty_exits:'—');
+ text('wait-basis',d?(d.wait_source===1?'MEASURED':'BASELINE')+' · '+fmt(d.service_time_min,2)+' min/person':'—');
+ text('wifi-diagnostics',d?'Stage '+d.wifi_stage+' / reason '+d.wifi_reason:'—');
 }
 function updateAI(data){
- const prediction=data?.prediction;
+ const prediction=data?.ok===true&&data?.cloud_status==='LIVE'?data.prediction:null;
  $('ai-waiting').hidden=true;$('ai-active').hidden=!prediction;$('ai-unavailable').hidden=!!prediction;
  if(prediction){badge('predicted-status',prediction.predicted_status);for(const label of labels){text('prob-'+label.toLowerCase(),prediction.probabilities?fmt(prediction.probabilities[label]*100,1)+'%':'Unavailable');}}
  const state=prediction&&transportOK?'ACTIVE':'TEMPORARILY UNAVAILABLE';text('evidence-ai',state);text('arch-ai',state);
@@ -565,6 +695,14 @@ function updateLive(data){
  text('timestamp-label',data.data_source==='LOCAL USB'?'USB received UTC:':'Cloud UTC:');
  text('channel',data.channel_id);text('entry-id',data.entry_id);text('evidence-entry',data.entry_id);
  const t=data.telemetry;
+ const source=data.data_source==='LOCAL USB'||data.source_mode==='local'?'local':'cloud';
+ if(source!==historySource){historySource=source;++historyRequest;historyRows=[];historySummary=null;renderStats();renderTable();drawAll();loadHistory();}
+ else if(!historyBusy&&!paused&&performance.now()-lastHistoryRefresh>=10000){loadHistory();}
+ $('cloud-exports').hidden=source==='local';
+ $('history-range').hidden=$('history-range-label').hidden=source!=='local';
+ $('history-size').hidden=$('history-size-label').hidden=source==='local';
+ text('history-title',source==='local'?'Local CSV history':'ThingSpeak history');
+ text('recent-title',source==='local'?'Recent local observations':'Recent cloud observations');
  if(!t){for(const field of ['queue_count','estimated_wait_min','entry_rate_per_min','exit_rate_per_min','rolling_avg_queue','net_growth_rate_per_min','queue_trend'])text(field,'—');badge('current_status','UNKNOWN');text('cloud-utc','—');text('cloud-local','—');}
  if(t){for(const field of ['queue_count','estimated_wait_min','entry_rate_per_min','exit_rate_per_min','rolling_avg_queue'])text(field,fmt(t[field],field==='queue_count'?0:field==='estimated_wait_min'?1:2));
  text('net_growth_rate_per_min',growth(t.net_growth_rate_per_min));badge('current_status',t.current_status);text('queue_trend',trends[t.queue_trend]);
@@ -572,15 +710,17 @@ function updateLive(data){
  const descriptions=['Queue is '+t.current_status,'Net growth is '+(t.net_growth_rate_per_min>0?'positive':t.net_growth_rate_per_min<0?'negative':'zero'),'Queue trend is '+t.queue_trend,t.entry_rate_per_min>t.exit_rate_per_min?'Entry rate exceeds exit rate':t.entry_rate_per_min<t.exit_rate_per_min?'Exit rate exceeds entry rate':'Entry and exit rates match'];
  $('interpretation').replaceChildren(...descriptions.map(s=>element('li',s)));}
  const c=data.collection;
- if(c){text('collection-summary',(c.collected??'—')+' / '+c.target);text('collection-start',c.start_id===null?'Collection start not configured':'From entry #'+c.start_id);text('collected',c.collected);text('target',c.target);text('remaining',c.remaining);text('progress-percent',c.progress_percent===null?'—':fmt(c.progress_percent,1)+'%');$('collection-progress').value=c.progress_percent??0;
- $('collection-complete').hidden=!c.complete;text('collection-complete','✓ '+c.target+'+ REAL HARDWARE READINGS COLLECTED');text('evidence-readings',c.collected);}
- updateAI(data);updateFreshness();text('dashboard-refreshed',new Date().toLocaleString());
+ if(c){text('collection-summary',c.collected);text('collection-start','Raw USB samples are preserved independently of browser refreshes.');text('collected',c.collected);
+ text('google-sheets-state',c.google_sheets_status??'UNAVAILABLE');text('synced-count',c.synced_count);text('pending-sync',c.pending_sync);
+ text('storage-note',c.storage_status==='ERROR'?'LOCAL STORAGE ERROR: new readings might not be recorded.':c.storage_status==='OK'?'Raw telemetry is saved locally. Google Sheets sync may lag while offline.':'Storage status unavailable; counts are not confirmed.');
+ text('evidence-readings',c.collected);}
+ updateAI(data);updateStaffAction(data);updateDiagnostics(data);updateFreshness();text('dashboard-refreshed',new Date().toLocaleString());
  $('live-error').hidden=transportOK;$('live-error').textContent=data.error||'Live refresh unavailable. Last successful values remain visible.';
 }
 async function refreshLive(){
  if(liveBusy)return;liveBusy=true;$('refresh-live').disabled=true;
  try{const {response,data}=await getJSON('/api/live');if(data.cloud_status){updateLive(data);}else{throw Error('Unavailable');}if(!response.ok)transportOK=false;}
- catch{transportOK=false;updateFreshness();updateAI(null);$('live-error').hidden=false;$('live-error').textContent='Live refresh failed. Last successful values remain visible; retrying next cycle.';}
+ catch{transportOK=false;updateFreshness();updateAI(null);updateStaffAction(null);updateDiagnostics(null);$('live-error').hidden=false;$('live-error').textContent='Live refresh failed. Last successful values remain visible; retrying next cycle.';}
  finally{liveBusy=false;$('refresh-live').disabled=false;nextRefresh=performance.now()+refreshMs;tick();}
 }
 function tick(){if(lastLive||!liveBusy)updateFreshness();const left=Math.max(0,Math.ceil((nextRefresh-performance.now())/1000));text('countdown',paused?'Live updates paused':liveBusy?'Refreshing live telemetry…':'Next refresh in '+left+'s');if(!paused&&!liveBusy&&left===0)refreshLive();}
@@ -595,45 +735,52 @@ function renderStats(){
 function renderTable(){
  const rows=[...historyRows].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)||b.entry_id-a.entry_id).slice(0,Number($('table-size').value));
  if(!rows.length){const tr=element('tr','');const td=element('td','No real records loaded.');td.colSpan=9;tr.append(td);$('recent-records').replaceChildren(tr);return;}
- $('recent-records').replaceChildren(...rows.map(row=>{const tr=element('tr','');for(const value of [row.entry_id,new Date(row.created_at).toLocaleString(),row.queue_count,fmt(row.entry_rate_per_min),fmt(row.exit_rate_per_min),growth(row.net_growth_rate_per_min),fmt(row.estimated_wait_min)])tr.append(element('td',value));
+ $('recent-records').replaceChildren(...rows.map(row=>{const tr=element('tr','');for(const value of [row.row_id??row.entry_id,new Date(row.created_at).toLocaleString(),row.queue_count,fmt(row.entry_rate_per_min),fmt(row.exit_rate_per_min),growth(row.net_growth_rate_per_min),fmt(row.estimated_wait_min)])tr.append(element('td',value));
  for(const [value,css] of [[row.current_status,row.current_status.toLowerCase()],[trends[row.queue_trend],'neutral']]){const td=element('td','');td.append(element('span',value,'badge '+css));tr.append(td);}return tr;}));
 }
 async function loadHistory(){
- const request=++historyRequest, count=$('history-size').value;
- $('refresh-history').disabled=true;text('history-state','Loading real cloud records…');
- try{const {response,data}=await getJSON('/api/history?results='+encodeURIComponent(count));if(request!==historyRequest)return;if(!response.ok||!data.ok)throw Error('History unavailable');
+ if(!historySource){text('history-state','Waiting to identify the telemetry source.');return;}
+ const request=++historyRequest, source=historySource, count=source==='local'?'8000':$('history-size').value;
+ historyBusy=true;$('refresh-history').disabled=true;text('history-state',source==='local'?'Reading saved local observations...':'Loading ThingSpeak observations...');
+ const query=source==='local'?'&source=local&minutes='+encodeURIComponent($('history-range').value):'&source=cloud';
+ try{const {response,data}=await getJSON('/api/history?results='+encodeURIComponent(count)+query);if(request!==historyRequest)return;if(!response.ok||!data.ok)throw Error('History unavailable');
  historyRows=data.records;historySummary=data.summary;renderStats();renderTable();drawAll();$('download-loaded').disabled=!historyRows.length;
- text('history-state',data.loaded+' actual records loaded (requested '+data.requested+'). Loaded '+new Date(data.loaded_at).toLocaleString()+'.'+(!data.loaded?' No history is available.':''));}
- catch{if(request===historyRequest)text('history-state','History unavailable or incomplete. '+(historyRows.length?'Showing the previous '+historyRows.length+' loaded records.':'No records displayed.')+' Use Refresh History to retry.');}
- finally{if(request===historyRequest)$('refresh-history').disabled=false;}
+ text('history-state',(source==='local'?'Local CSV: ':'ThingSpeak: ')+data.loaded+' real observations. '+(data.truncated?'Showing the latest 8000; narrow the time range for detail. ':'')+(!data.loaded?(source==='local'?'No saved USB readings in this range.':'No valid ThingSpeak observations in this range.')+' ':'')+(data.invalid_rows?data.invalid_rows+' malformed rows excluded. ':'')+'Refreshed '+new Date(data.loaded_at).toLocaleTimeString()+'.');}
+ catch{if(request===historyRequest)text('history-state',(source==='local'?'Local CSV':'Cloud')+' history unavailable. '+(historyRows.length?'Showing the previous '+historyRows.length+' loaded records.':'No records displayed.')+' Use Refresh History to retry.');}
+ finally{if(request===historyRequest){historyBusy=false;lastHistoryRefresh=performance.now();$('refresh-history').disabled=false;}}
 }
-$('history-size').addEventListener('change',loadHistory);$('refresh-history').addEventListener('click',loadHistory);$('table-size').addEventListener('change',renderTable);
-$('download-loaded').addEventListener('click',()=>{const cell=value=>'"'+String(value).replaceAll('"','""')+'"';const csv=[fields.join(','),...historyRows.map(row=>fields.map(key=>cell(row[key])).join(','))].join('\r\n')+'\r\n';const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='smart_queue_loaded_hardware_telemetry_'+new Date().toISOString().slice(0,10)+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
+function changeHistoryRange(){historyRows=[];historySummary=null;renderStats();renderTable();drawAll();return loadHistory();}
+$('history-range').addEventListener('change',changeHistoryRange);$('history-size').addEventListener('change',changeHistoryRange);$('refresh-history').addEventListener('click',loadHistory);$('table-size').addEventListener('change',renderTable);
+$('download-loaded').addEventListener('click',()=>{const cell=value=>'"'+String(value).replaceAll('"','""')+'"';const exportFields=historySource==='local'?['row_id','session_id',...fields.filter(key=>key!=='entry_id')]:fields;const csv=[exportFields.join(','),...historyRows.map(row=>exportFields.map(key=>cell(row[key]??'')).join(','))].join('\r\n')+'\r\n';const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='smart_queue_'+historySource+'_history_'+new Date().toISOString().slice(0,10)+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
 
 const chartSpecs={
  'queue-chart':{fields:['queue_count'],names:['Queue'],colors:['#5de4b2'],unit:'People'},
  'wait-chart':{fields:['estimated_wait_min'],names:['Wait'],colors:['#83b8ff'],unit:'Minutes'},
  'rate-chart':{fields:['entry_rate_per_min','exit_rate_per_min'],names:['Entry','Exit'],colors:['#5de4b2','#ffc469'],unit:'People / min'},
- 'status-chart':{fields:[],names:labels,colors:['#5de4b2','#ffc469','#ff8496'],unit:'Records'}
+ 'status-chart':{fields:['current_status'],names:['Congestion'],colors:['#ffc469'],unit:'Congestion'}
 };
 function drawChart(id){
  const canvas=$(id),box=canvas.getBoundingClientRect(),dpr=window.devicePixelRatio||1,w=Math.max(200,box.width),h=245;
  canvas.width=w*dpr;canvas.height=h*dpr;const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);ctx.font='11px system-ui';ctx.fillStyle='#a0b2ca';
  if(!historyRows.length){ctx.textAlign='center';ctx.fillText('No real history loaded',w/2,h/2);canvas.chart=null;return;}
  const spec=chartSpecs[id],left=48,right=w-16,top=26,bottom=h-43,pw=right-left,ph=bottom-top;
- const counts=labels.map(label=>historyRows.filter(row=>row.current_status===label).length);
- let max=id==='status-chart'?Math.max(...counts,1):1;
+ let max=id==='status-chart'?2:1;
  if(id!=='status-chart')for(const row of historyRows)for(const key of spec.fields)max=Math.max(max,row[key]);
- max=Math.ceil(max*1.12*10)/10;
+ if(id!=='status-chart')max=Math.ceil(max*1.12*10)/10;
  const y=value=>bottom-(value/max)*ph;
  if(id==='queue-chart'){for(const [lo,hi,color] of [[0,3,'#5de4b210'],[3,8,'#ffc46910'],[8,max,'#ff84960e']]){if(lo>=max)continue;ctx.fillStyle=color;ctx.fillRect(left,y(Math.min(hi,max)),pw,y(lo)-y(Math.min(hi,max)));}}
- ctx.textAlign='right';for(let i=0;i<=4;i++){const value=max*i/4,yy=y(value);ctx.strokeStyle='#2b3b51';ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(right,yy);ctx.stroke();ctx.fillStyle='#a0b2ca';ctx.fillText(value>=10?value.toFixed(0):value.toFixed(1),left-8,yy+4);}
+ ctx.textAlign='right';for(let i=0;i<=4;i++){const value=max*i/4,yy=y(value);if(id==='status-chart'&&!Number.isInteger(value))continue;ctx.strokeStyle='#2b3b51';ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(right,yy);ctx.stroke();ctx.fillStyle='#a0b2ca';ctx.fillText(id==='status-chart'?labels[value]:(value>=10?value.toFixed(0):value.toFixed(1)),left-8,yy+4);}
  ctx.textAlign='left';ctx.fillText(spec.unit,left,13);
- if(id==='status-chart'){
- const slot=pw/3;counts.forEach((value,index)=>{const x=left+slot*index+slot*.2;ctx.fillStyle=spec.colors[index];ctx.fillRect(x,y(value),slot*.6,bottom-y(value));ctx.textAlign='center';ctx.fillText(labels[index],x+slot*.3,bottom+20);ctx.fillText(String(value),x+slot*.3,y(value)-6);});canvas.chart={left,right,counts};return;}
  const times=historyRows.map(row=>new Date(row.created_at).getTime()),first=times[0],last=times[times.length-1],span=Math.max(1,last-first);
  const x=index=>times.length===1?left+pw/2:left+(times[index]-first)/span*pw;
- spec.fields.forEach((key,series)=>{ctx.strokeStyle=spec.colors[series];ctx.lineWidth=2;ctx.beginPath();historyRows.forEach((row,index)=>{if(index===0)ctx.moveTo(x(index),y(row[key]));else ctx.lineTo(x(index),y(row[key]));});ctx.stroke();if(historyRows.length===1){ctx.fillStyle=spec.colors[series];ctx.beginPath();ctx.arc(x(0),y(historyRows[0][key]),3,0,Math.PI*2);ctx.fill();}});
+ const valueOf=(row,key)=>key==='current_status'?labels.indexOf(row[key]):row[key];
+ const disconnected=index=>index>0&&index<historyRows.length&&((historyRows[index].session_id&&historyRows[index].session_id!==historyRows[index-1].session_id)||times[index]-times[index-1]>(historySource==='local'?5000:60000));
+ spec.fields.forEach((key,series)=>{ctx.strokeStyle=spec.colors[series];ctx.lineWidth=2;ctx.beginPath();historyRows.forEach((row,index)=>{
+ const value=valueOf(row,key);
+ if(index===0||disconnected(index)){ctx.moveTo(x(index),y(value));}
+ else{if(key==='current_status')ctx.lineTo(x(index),y(valueOf(historyRows[index-1],key)));ctx.lineTo(x(index),y(value));}
+ });ctx.stroke();
+ ctx.fillStyle=spec.colors[series];historyRows.forEach((row,index)=>{if(historyRows.length<=100||index===0||index===historyRows.length-1||disconnected(index)||disconnected(index+1)){ctx.beginPath();ctx.arc(x(index),y(valueOf(row,key)),2,0,Math.PI*2);ctx.fill();}});});
  const ticks=[...new Set([0,Math.floor((historyRows.length-1)/2),historyRows.length-1])];ctx.fillStyle='#a0b2ca';ticks.forEach((index,j)=>{ctx.textAlign=j===0?'left':j===ticks.length-1?'right':'center';ctx.fillText(new Date(times[index]).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),x(index),bottom+20);});ctx.textAlign='center';ctx.fillText('Time · local',left+pw/2,h-4);
  canvas.chart={left,right,x};
 }
@@ -663,13 +810,13 @@ for(const [index,id] of Object.keys(chartSpecs).entries()){
  });
 }
 function showTooltip(id,event){const canvas=$(id),chart=canvas.chart,tip=canvas.nextElementSibling;if(!chart)return;const px=event.clientX-canvas.getBoundingClientRect().left;const spec=chartSpecs[id];
- if(id==='status-chart'){const index=Math.max(0,Math.min(2,Math.floor((px-chart.left)/(chart.right-chart.left)*3)));tip.textContent=labels[index]+': '+chart.counts[index]+' records / '+fmt(chart.counts[index]/historyRows.length*100,1)+'%';}
- else{let nearest=0;for(let i=1;i<historyRows.length;i++)if(Math.abs(chart.x(i)-px)<Math.abs(chart.x(nearest)-px))nearest=i;const row=historyRows[nearest];tip.textContent='#'+row.entry_id+' · '+new Date(row.created_at).toLocaleString()+'\n'+spec.fields.map((key,i)=>spec.names[i]+': '+fmt(row[key])).join('  |  ');}
+ let nearest=0;for(let i=1;i<historyRows.length;i++)if(Math.abs(chart.x(i)-px)<Math.abs(chart.x(nearest)-px))nearest=i;
+ const row=historyRows[nearest];tip.textContent=(row.row_id??('#'+row.entry_id))+' | '+new Date(row.created_at).toLocaleString()+'\n'+spec.fields.map((key,i)=>spec.names[i]+': '+(key==='current_status'?row[key]:fmt(row[key]))).join('  |  ');
  tip.hidden=false;
 }
 for(const id of Object.keys(chartSpecs)){const canvas=$(id);canvas.addEventListener('pointermove',event=>showTooltip(id,event));canvas.addEventListener('click',event=>showTooltip(id,event));canvas.addEventListener('pointerleave',()=>canvas.nextElementSibling.hidden=true);canvas.addEventListener('blur',()=>canvas.nextElementSibling.hidden=true);}
 let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(drawAll,120);});
-renderStats();drawAll();refreshLive();loadHistory();setInterval(tick,1000);
+renderStats();drawAll();refreshLive();setInterval(tick,1000);
 """
 
 
@@ -679,6 +826,79 @@ def render_dashboard(ml_disabled: bool = False) -> str:
             .replace("__AI_HIDDEN__", "" if ml_disabled else "hidden")
             .replace("__WAIT_HIDDEN__", "hidden" if ml_disabled else "")
             .replace("__AI_STATE__", "TEMPORARILY UNAVAILABLE" if ml_disabled else "UNKNOWN"))
+
+
+
+
+AUDIENCE_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Smart Queue · Live Wait</title>
+<style>
+:root{color-scheme:dark;--bg:#071322;--panel:#10253a;--text:#f1f8ff;--muted:#a8bfd4;--mint:#63e9bd;--amber:#ffc477;--red:#ffa0a8}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at top right,#174362,#071322 62%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:1180px;margin:auto;padding:clamp(20px,4vw,60px)}nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+a{color:var(--mint);text-decoration:none}a:focus-visible{outline:2px solid var(--mint);outline-offset:6px}.brand{letter-spacing:.14em;color:var(--mint);font-size:12px;font-weight:800}
+.status{display:inline-flex;align-items:center;gap:10px;border:1px solid #34516c;border-radius:100px;padding:8px 14px;color:var(--muted);font-size:14px}
+h1{font-size:clamp(36px,5.6vw,70px);letter-spacing:-.055em;line-height:1.06;margin:60px 0 14px}p{color:var(--muted);line-height:1.5}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:38px}.tile{background:linear-gradient(145deg,#15324b,#0e2236);border:1px solid #32516a;border-radius:24px;padding:clamp(22px,4vw,42px)}
+.tile small{color:var(--muted);font-size:clamp(15px,1.5vw,19px)}.big{font-size:clamp(74px,12vw,154px);font-weight:800;letter-spacing:-.07em;line-height:1.15;margin:8px 0}.big span{font-size:22px;letter-spacing:0;font-weight:500;color:var(--muted)}
+.state{display:inline-block;border-radius:10px;padding:9px 16px;font-weight:800;font-size:clamp(19px,2.5vw,32px);background:#224034;color:var(--mint)}.state.medium{background:#493b25;color:var(--amber)}.state.high{background:#4a2936;color:var(--red)}.state.unknown{background:#243449;color:var(--muted)}
+.lower{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}.sub{background:#10253a;border:1px solid #32516a;border-radius:20px;padding:24px}.sub strong{display:block;font-size:25px;margin:8px 0}.sub label{color:var(--mint);font-size:12px;letter-spacing:.13em;font-weight:800}
+.note{border:1px solid #34516c;padding:16px;border-radius:14px;margin-top:22px}.small{font-size:13px;color:var(--muted);margin-top:14px}
+@media(max-width:720px){.metrics,.lower{grid-template-columns:1fr}h1{margin-top:34px}.tile{padding:24px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style></head><body><main>
+<nav><div class="brand">SMART QUEUE · LIVE STATUS</div><a href="/admin">Admin view ↗</a></nav>
+<h1>Plan your wait.<br>See the queue.</h1><p>Live queue information from the monitored service area. Estimates can change as people enter or leave.</p>
+<div role="status" aria-live="polite" class="status" id="live">Connecting to queue monitor…</div>
+<section class="metrics" aria-label="Queue and waiting time">
+<div class="tile"><small>People currently in queue</small><div class="big" id="q">—</div><small>Current observed count</small></div>
+<div class="tile"><small>Estimated wait for a new arrival</small><div class="big"><span id="wait">—</span><span> min</span></div><small>Single-counter throughput estimate</small></div></section>
+<section class="lower"><div class="sub"><label>CURRENT CONGESTION</label><strong><span class="state unknown" id="level">UNKNOWN</span></strong><p id="trend">Awaiting queue trend</p></div>
+<div class="sub"><label>AI OUTLOOK · NEXT ~10 MIN</label><strong id="forecast">Awaiting forecast</strong><p id="forecast-detail">Model forecast when live data is available; not a guaranteed wait time.</p></div></section>
+<div class="note"><strong id="advice">Waiting for live queue updates</strong><p id="advice-detail">Information appears when fresh telemetry is available.</p></div>
+<p class="small">Last live reading: <time id="age">—</time> · Updates automatically · <span id="source">Connecting…</span></p>
+<noscript>Enable JavaScript to display current queue readings.</noscript>
+</main><script>
+'use strict';
+const el=id=>document.getElementById(id);let last=null,received=0,busy=false,next=0;
+const trendText={RISING:'Queue is rising',FALLING:'Queue is falling',STABLE:'Queue is stable'};
+function clearLive(state){el('live').textContent=state;el('q').textContent='—';el('wait').textContent='—';el('level').textContent='UNKNOWN';el('level').className='state unknown';el('trend').textContent='Queue trend unavailable';el('forecast').textContent='Not available';el('forecast-detail').textContent='Fresh telemetry is required for an AI outlook.';el('advice').textContent='Live queue temporarily unavailable';el('advice-detail').textContent='Please check again shortly.';el('source').textContent='Source unavailable';}
+function show(d){
+ last=d;received=performance.now();const t=d.telemetry;
+ if(!d.ok||d.cloud_status!=='LIVE'||!t||!Number.isFinite(d.telemetry_age_seconds)||d.telemetry_age_seconds<0||d.telemetry_age_seconds>(d.freshness_seconds??5)){clearLive('Waiting for a fresh queue reading');return;}
+ el('live').textContent='LIVE QUEUE UPDATES';el('q').textContent=String(t.queue_count);
+ el('wait').textContent=Number(t.estimated_wait_min).toFixed(1);
+ el('level').textContent=t.current_status;el('level').className='state '+t.current_status.toLowerCase();
+ el('trend').textContent=trendText[t.queue_trend]||'Trend unavailable';
+ const pred=d.prediction?.predicted_status;
+ el('forecast').textContent=pred?pred+' congestion expected':'Forecast temporarily unavailable';
+ el('forecast-detail').textContent=pred?'10-minute synthetic-trained model outlook, not a guarantee.':'Current queue information remains available.';
+ if(t.current_status==='HIGH'){
+   el('advice').textContent='Queue is currently busy';el('advice-detail').textContent='Please allow extra time. Staff may consider increasing service capacity.';
+ }else if(pred==='HIGH'){
+   el('advice').textContent='Busier period may be ahead';el('advice-detail').textContent='Consider planning extra time for your visit.';
+ }else{
+   el('advice').textContent='Live queue information is available';el('advice-detail').textContent='Check this display for updated wait estimates.';
+ }
+ el('source').textContent=d.data_source==='LOCAL USB'?'Local sensor feed':'Cloud telemetry feed';
+}
+async function refresh(){if(busy)return;busy=true;
+ try{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),8000);
+   try{const response=await fetch('/api/live',{cache:'no-store',signal:controller.signal});const d=await response.json();show(d);next=performance.now()+(Number(d.refresh_seconds)||2)*1000;}
+   finally{clearTimeout(timer);}
+ }catch{last=null;clearLive('Connection to queue monitor unavailable');next=performance.now()+3000;}
+ finally{busy=false;}}
+function tick(){if(last?.ok&&last.cloud_status==='LIVE'&&last.telemetry){const age=typeof last.telemetry_age_seconds==='number'?last.telemetry_age_seconds+(performance.now()-received)/1000:Infinity;
+ if(age>(Number(last.freshness_seconds)||5))clearLive('Queue readings are stale');
+ else el('age').textContent=Math.max(0,Math.floor(age))+' seconds ago';}
+ if(!busy&&performance.now()>=next)refresh();}
+refresh();setInterval(tick,1000);
+</script></body></html>"""
+
+
+def render_audience() -> str:
+    """Read-only, public-facing queue display. Not an authentication boundary."""
+    return AUDIENCE_PAGE
 
 
 if __name__ == "__main__":

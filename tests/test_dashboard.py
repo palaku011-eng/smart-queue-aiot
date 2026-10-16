@@ -63,7 +63,14 @@ class TestDashboard(unittest.TestCase):
         self.bridge.poll_telemetry.return_value = self.result
         self.bridge.predict_telemetry.return_value = self.result["prediction"]
         self.bridge.history.return_value = history_records()
-        self.dashboard = Dashboard(self.bridge)
+        self.dataset_reader = Mock()
+        self.dataset_reader.dataset_status.return_value = {
+            "target":1000, "collected":123, "remaining":877, "progress_percent":12.3,
+            "complete":False, "storage_status":"OK", "google_sheets_status":"PENDING",
+            "synced_count":100, "pending_sync":23,
+        }
+        self.dataset_reader.local_csv_bytes.return_value = b"row_id,queue_count,google_sheets_synced\r\nlocal:1,7,false\r\n"
+        self.dashboard = Dashboard(self.bridge, local_reader=self.dataset_reader)
         self.html = render_dashboard()
 
     def api(self, path="/api/live") -> tuple[int, dict]:
@@ -81,7 +88,7 @@ class TestDashboard(unittest.TestCase):
         self.bridge.history.assert_not_called()
 
     def test_live_status_section(self) -> None:
-        for text in ("Live system status", "Cloud", "ThingSpeak", "Last update age", "Collection progress", "Channel", "Latest Entry ID"):
+        for text in ("Live system status", "Cloud", "ThingSpeak", "Last update age", "Local USB", "Channel", "Latest cloud entry"):
             self.assertIn(text, self.html)
         self.assertNotIn('class="badge live">LIVE', self.html)
 
@@ -143,7 +150,7 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIsNone(data["telemetry"])
         self.assertIsNone(data["entry_id"])
-        self.assertIsNone(data["collection"]["collected"])
+        self.assertEqual(data["collection"]["collected"], 123)
         self.assertEqual(data["cloud_status"], "OFFLINE")
 
     def test_live_cache_across_tabs(self) -> None:
@@ -173,7 +180,7 @@ class TestDashboard(unittest.TestCase):
         self.assertIsNone(data["prediction"])
         self.bridge.predict_telemetry.assert_not_called()
         self.assertIn('id="ai-unavailable" >', render_dashboard(True))
-        for text in ("AI Congestion Forecast", "Temporarily unavailable on this Windows PC",
+        for text in ("AI Congestion Forecast", "Forecast temporarily unavailable",
                      "Live IoT telemetry remains active"):
             self.assertIn(text, self.html)
 
@@ -199,7 +206,11 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(progress["remaining"], 877)
         self.assertEqual(progress["progress_percent"], 12.3)
         self.assertFalse(progress["complete"])
-        self.assertEqual(self.api()[1]["collection"], progress)
+        local = self.api()[1]["collection"]
+        self.assertEqual(local["collected"], 123)
+        self.assertEqual(local["progress_percent"], 12.3)
+        self.assertIsNone(local["start_id"])
+        self.assertEqual(local["google_sheets_status"], "PENDING")
 
     def test_collection_start_boundaries(self) -> None:
         for latest, expected in ((177,0),(178,1),(179,2)):
@@ -214,7 +225,9 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(result["remaining"],0)
             self.assertEqual(result["progress_percent"],100)
         self.assertEqual(collection_progress(190,178,10)["collected"],13)
-        self.assertIn("REAL HARDWARE READINGS COLLECTED", self.html)
+        self.assertIn("DATASET EVIDENCE", self.html)
+        self.assertNotIn('id="progress"', self.html)
+        self.assertNotIn("Collection progress", self.html)
 
     def test_collection_configuration_validation(self) -> None:
         for name in ("SMART_QUEUE_COLLECTION_START_ID", "SMART_QUEUE_COLLECTION_TARGET_COUNT", "THINGSPEAK_CHANNEL_ID"):
@@ -304,7 +317,7 @@ class TestDashboard(unittest.TestCase):
         self.result["read_api_key"]="dummy-secret"
         self.result["telemetry"]["secret"]="dummy-secret"
         self.bridge.history.return_value[0]["api_key"]="dummy-secret"
-        for route in ("/", "/api/live", "/api/history", "/download.csv"):
+        for route in ("/", "/api/live", "/api/history", "/download.csv", "/download-local.csv"):
             self.assertNotIn(b"dummy-secret",self.dashboard.response(route)[2])
 
     def test_health_and_unknown_paths_do_not_fetch(self) -> None:
@@ -315,10 +328,11 @@ class TestDashboard(unittest.TestCase):
 
     def test_controls_charts_table_and_evidence_present(self) -> None:
         for text in ("Refresh Now","Pause Live Updates","Resume Live Updates","Refresh History",
-                     "REAL CLOUD DATA EXPORT","Download Latest 100 CSV","Download Latest 500 CSV",
+                     "REAL DATA EXPORT","Download Queue Events CSV","Download Raw Hardware CSV","REAL CLOUD DATA EXPORT",
+                     "Download Latest 100 CSV","Download Latest 500 CSV",
                      "Download Latest 1000 CSV","Download Loaded History CSV","SESSION ANALYTICS",
                      "PHASE-2 VERIFICATION","SYSTEM ARCHITECTURE","HOW THE SYSTEM IS THINKING",
-                     "Current telemetry interpretation","not AI predictions","Recent Cloud Records"):
+                     "Current telemetry interpretation","not AI predictions","Recent observations"):
             self.assertIn(text,self.html)
         for chart in ("queue-chart","wait-chart","rate-chart","status-chart"):
             self.assertIn(f'<canvas id="{chart}"',self.html)
@@ -358,8 +372,8 @@ class TestDashboard(unittest.TestCase):
             match = re.search(r'id="' + field + r'"[^>]*>([^<]*)<', self.html)
             self.assertIsNotNone(match, field)
             self.assertIn(match.group(1), ("—", "UNKNOWN"))
-        for field in ("collected", "target", "remaining", "collection-summary"):
-            self.assertIn(f'id="{field}">—<', self.html)
+        for field in ("collected", "pending-sync", "collection-summary"):
+            self.assertIn(f'id="{field}">&mdash;<', self.html)
         self.assertNotIn("178", self.html)
         self.assertNotIn("dummy-secret", self.html)
         self.assertNotIn("dummy-secret", SCRIPT)
@@ -397,14 +411,23 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("Exports real ThingSpeak hardware telemetry.", self.html)
         self.assertIn("<th>Local Time</th>", self.html)
 
-    def test_progress_uses_latest_entry_and_environment_configuration(self) -> None:
+    def test_progress_uses_local_persisted_rows_and_environment_target(self) -> None:
+        reader = Mock()
+        reader.dataset_status.return_value = {
+            "target":20, "collected":10, "remaining":10, "progress_percent":50.0,
+            "complete":False, "storage_status":"OK", "google_sheets_status":"PENDING",
+            "synced_count":8, "pending_sync":2,
+        }
         with patch.dict("os.environ", {"SMART_QUEUE_COLLECTION_START_ID":"291",
                                        "SMART_QUEUE_COLLECTION_TARGET_COUNT":"20"}):
-            dashboard = Dashboard(self.bridge)
+            dashboard = Dashboard(self.bridge, local_reader=reader)
         _, data = dashboard.live()
         self.assertEqual(data["entry_id"], 300)
-        self.assertEqual(data["collection"], {"start_id":291, "target":20, "collected":10,
-                                             "remaining":10, "progress_percent":50.0, "complete":False})
+        self.assertEqual(data["collection"], {
+            "start_id":None, "target":20, "collected":10, "remaining":10,
+            "progress_percent":50.0, "complete":False, "storage_status":"OK",
+            "google_sheets_status":"PENDING", "synced_count":8, "pending_sync":2,
+        })
 
     def test_csv_uses_cloud_http_and_parser_without_padding_missing_rows(self) -> None:
         from cloud.thingspeak_live import ThingSpeakLive
@@ -432,6 +455,12 @@ class TestDashboard(unittest.TestCase):
                   "age_seconds":0.5, "wifi_connected":False, "cloud_synced":False}
         reader = Mock()
         reader.latest.return_value = {**result, **overrides}
+        reader.dataset_status.return_value = {
+            "target":1000, "collected":0, "remaining":1000, "progress_percent":0.0,
+            "complete":False, "storage_status":"OK", "google_sheets_status":"NOT CONFIGURED",
+            "synced_count":0, "pending_sync":0,
+        }
+        reader.local_csv_bytes.return_value = b"row_id,google_sheets_synced\r\n"
         return reader
 
     def test_local_mode_works_without_wifi_cloud_or_secrets(self) -> None:
@@ -448,10 +477,12 @@ class TestDashboard(unittest.TestCase):
         self.assertFalse(data["wifi_connected"])
         self.assertFalse(data["cloud_synced"])
         self.assertIsNone(data["entry_id"])
-        self.assertIsNone(data["collection"]["collected"])
+        self.assertEqual(data["collection"]["collected"], 0)
+        self.assertEqual(data["collection"]["google_sheets_status"], "NOT CONFIGURED")
         self.assertEqual(data["refresh_seconds"], 2)
         self.assertEqual(dashboard.response("/api/history")[0], 503)
         self.assertEqual(dashboard.response("/download.csv")[0], 503)
+        self.assertEqual(dashboard.response("/download-local.csv")[0], 200)
         self.bridge.poll_telemetry.assert_not_called()
         self.bridge.history.assert_not_called()
         self.bridge.predict_telemetry.assert_not_called()
@@ -533,7 +564,7 @@ class TestDashboard(unittest.TestCase):
         reader.latest.assert_called_once_with(predict=False)
 
     def test_local_connectivity_html_has_no_credentials(self) -> None:
-        for label in ("DATA SOURCE:", "ESP32:", "Wi-Fi:", "ThingSpeak Sync:",
+        for label in ("DATA SOURCE:", "Local USB:", "ESP32 Wi-Fi:", "ESP32 ThingSpeak upload:",
                       "AI Congestion Prediction - Next 10 Minutes"):
             self.assertIn(label, self.html)
         self.assertNotIn("dummy-secret", self.html)
@@ -641,7 +672,7 @@ class Element {
 }
 const nodes=new Map(input.ids.map(id=>[id,new Element(id)]));
 for(const id of ['queue-chart','wait-chart','rate-chart','status-chart'])nodes.get(id).nextElementSibling=new Element();
-nodes.get('history-size').value='100';nodes.get('table-size').value='10';
+nodes.get('history-range').value='60';nodes.get('history-size').value='100';nodes.get('table-size').value='10';
 const ctx={console,Date,Intl,Math,Number,String,Object,Array,Set,Promise,Blob,AbortController,
  performance:{now:()=>clock},window:{devicePixelRatio:1,addEventListener(){}},
  document:{getElementById:id=>{assert(nodes.has(id),'Missing ID '+id);return nodes.get(id);},createElement:()=>new Element()},
@@ -657,32 +688,32 @@ const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmedia
  assert.equal(nodes.get('cloud-state').textContent,'LIVE');assert.equal(nodes.get('collected').textContent,'123');
  assert.equal(nodes.get('prob-high').textContent,'70.0%');assert.equal(nodes.get('recent-records').children.length,10);
  nodes.get('pause-live').events.click();clock=70000;vm.runInContext('tick()',ctx);await settle();
- assert.equal(urls.length,2);assert.equal(nodes.get('cloud-state').textContent,'STALE');assert.equal(nodes.get('countdown').textContent,'Live updates paused');
+ assert.equal(urls.length,2);assert.equal(nodes.get('cloud-state').textContent,'STALE');assert.equal(nodes.get('queue_count').textContent,'Unavailable');assert.equal(nodes.get('ai-active').hidden,true);assert.equal(nodes.get('countdown').textContent,'Live updates paused');
  nodes.get('pause-live').events.click();liveFailure=true;await nodes.get('refresh-live').events.click();
- assert.equal(nodes.get('cloud-state').textContent,'OFFLINE');assert.equal(nodes.get('queue_count').textContent,'7');
+ assert.equal(nodes.get('cloud-state').textContent,'OFFLINE');assert.equal(nodes.get('queue_count').textContent,'Unavailable');
  liveFailure=false;input.live.telemetry.queue_count=9;await nodes.get('refresh-live').events.click();
  assert.equal(nodes.get('queue_count').textContent,'9');assert.equal(nodes.get('cloud-state').textContent,'LIVE');
- assert.equal(urls.filter(url=>url.includes('history')).length,1);
+ assert.equal(urls.filter(url=>url.includes('history')).length,2);
  nodes.get('history-size').value='50';await nodes.get('history-size').events.change();
- assert(urls.includes('/api/history?results=50'));
+ assert(urls.includes('/api/history?results=50&source=cloud'));
  nodes.get('table-size').value='25';nodes.get('table-size').events.change();assert.equal(nodes.get('recent-records').children.length,15);
  assert.equal(nodes.get('recent-records').children[0].children[0].textContent,300);
  assert.equal(nodes.get('recent-records').children[0].children[2].textContent,input.history.records[14].queue_count);
  assert.equal(vm.runInContext('JSON.stringify(historyRows)',ctx),JSON.stringify(input.history.records));
  for(const [id,value] of Object.entries({estimated_wait_min:'11.7',entry_rate_per_min:'1.40',exit_rate_per_min:'0.60',net_growth_rate_per_min:'+0.80',rolling_avg_queue:'6.20',current_status:'MEDIUM'}))assert.equal(nodes.get(id).textContent,value);
  assert(nodes.get('queue_trend').textContent.includes('RISING'));
- assert.equal(nodes.get('collection-summary').textContent,'123 / 1000');
+ assert.equal(nodes.get('collection-summary').textContent,'123');
  input.live.collection={start_id:291,target:20,collected:10,remaining:10,progress_percent:50,complete:false};
- await nodes.get('refresh-live').events.click();assert.equal(nodes.get('target').textContent,'20');
- assert.equal(nodes.get('collection-summary').textContent,'10 / 20');
- assert.equal(nodes.get('progress-percent').textContent,'50.0%');
+ await nodes.get('refresh-live').events.click();
+ assert.equal(nodes.get('collection-summary').textContent,'10');
+ assert(!nodes.has('progress-percent'));assert(!nodes.has('target'));
  nodes.get('queue-chart').events.pointermove({clientX:200});assert.equal(nodes.get('queue-chart').nextElementSibling.hidden,false);
  assert(nodes.get('queue-chart').nextElementSibling.textContent.includes('Queue:'));
  nodes.get('status-tab').events.click();
  assert.equal(nodes.get('queue-panel').hidden,true);assert.equal(nodes.get('status-panel').hidden,false);
  assert.equal(nodes.get('status-tab')['aria-selected'],'true');
- assert.deepEqual(Array.from(nodes.get('status-chart').chart.counts),[5,5,5]);
- nodes.get('status-chart').events.click({clientX:200});assert(nodes.get('status-chart').nextElementSibling.textContent.includes('records'));
+ assert.equal(typeof nodes.get('status-chart').chart.x,'function');
+ nodes.get('status-chart').events.click({clientX:200});assert(nodes.get('status-chart').nextElementSibling.textContent.includes('Congestion:'));
  nodes.get('status-tab').events.keydown({key:'Home',preventDefault(){}});
  assert.equal(nodes.get('queue-panel').hidden,false);assert.equal(nodes.get('status-panel').hidden,true);
  assert.equal(nodes.get('queue-tab').focused,true);
@@ -695,11 +726,20 @@ const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmedia
  await nodes.get('refresh-live').events.click();
  assert.equal(nodes.get('data-source').textContent,'LOCAL USB');
  assert.equal(nodes.get('cloud-state').textContent,'LIVE');assert.equal(nodes.get('esp32-state').textContent,'CONNECTED');
- assert.equal(nodes.get('wifi-state').textContent,'OFFLINE');assert.equal(nodes.get('sync-state').textContent,'OFFLINE');
+ assert.equal(nodes.get('wifi-state').textContent,'OFFLINE');assert.equal(nodes.get('sync-state').textContent,'NOT CONFIRMED');
  assert.equal(nodes.get('queue_count').textContent,'9');assert.equal(nodes.get('prob-high').textContent,'70.0%');
  assert.equal(vm.runInContext('refreshMs',ctx),2000);
  assert.equal(vm.runInContext('growth(0)',ctx),'0.00');assert.equal(vm.runInContext('growth(-0.5)',ctx),'-0.50');
- clock+=20001;vm.runInContext('tick()',ctx);await settle();assert.equal(urls.filter(url=>url.includes('history')).length,3);
+ assert(urls.includes('/api/history?results=8000&source=local&minutes=60'));
+ assert.equal(nodes.get('cloud-history-workspace').hidden,false);
+ historyFailure=false;input.history.records.forEach((r,i)=>{r.row_id='test:'+i;r.session_id='test';});
+ await nodes.get('refresh-history').events.click();
+ assert(nodes.get('history-state').textContent.startsWith('Local CSV:'));
+ nodes.get('history-range').value='15';await nodes.get('history-range').events.change();
+ assert(urls.includes('/api/history?results=8000&source=local&minutes=15'));
+ nodes.get('pause-live').events.click();clock+=6000;vm.runInContext('tick()',ctx);
+ assert.equal(nodes.get('ai-active').hidden,true);assert.notEqual(nodes.get('evidence-ai').textContent,'ACTIVE');
+ assert.equal(nodes.get('recent-records').children.length,15);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
         result=subprocess.run(["node","-e",harness],input=json.dumps(data),encoding="utf-8",

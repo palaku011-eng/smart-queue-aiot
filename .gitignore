@@ -36,3 +36,6 @@ data/synthetic/*.csv
 data/real/*.csv
 
 simulation/wokwi_queue/build/
+
+data/real/hardware_telemetry.csv
+data/real/hardware_telemetry.google_synced.log

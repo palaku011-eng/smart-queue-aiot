@@ -1,6 +1,8 @@
 """USB parsing and reader lifecycle tests; no hardware, network, or ML DLLs."""
 
 import io
+import ast
+import re
 import subprocess
 import sys
 import unittest
@@ -17,6 +19,19 @@ from local_live.serial_live import (
 LINE = b"SQ|q=2|er=1.000|xr=0.500|ng=0.500|avg=1.500|wait=4.000|status=0|trend=1|wifi=0|cloud=0"
 FEATURES = ["queue_count", "entry_rate_per_min", "exit_rate_per_min", "net_growth_rate_per_min",
             "rolling_avg_queue", "queue_trend", "estimated_wait_min", "current_status"]
+V2_DIAGNOSTICS = {
+    "v": 2, "entry_sensor": 1, "exit_sensor": 0, "accepted_entries": 4,
+    "accepted_exits": 2, "ignored_empty_exits": 1, "service_time_min": 2.0,
+    "wait_source": 0, "wifi_status": 6, "wifi_stage": 7, "wifi_reason": 202,
+    "wifi_associated": 0, "rssi": 0, "wifi_channel": 0, "ssid_visible": 1,
+    "wifi_auth": 3, "ip_ready": 0, "internet": 2, "thingspeak_state": 2,
+    "cloud_age_sec": -1,
+}
+
+
+def v2_line(**changes):
+    fields = dict(V2_DIAGNOSTICS, **changes)
+    return LINE + b"|" + "|".join(f"{key}={value}" for key, value in fields.items()).encode()
 
 
 def changed(key, value):
@@ -25,6 +40,94 @@ def changed(key, value):
 
 
 class TestSerialParsing(unittest.TestCase):
+    def test_v2_preserves_exact_legacy_ml_features(self):
+        result = parse_telemetry_line(v2_line() + b"\n")
+        self.assertEqual(result["telemetry"], parse_telemetry_line(LINE)["telemetry"])
+        self.assertEqual(list(result["telemetry"]), FEATURES)
+        self.assertEqual(result["diagnostics"], V2_DIAGNOSTICS)
+        self.assertNotIn("diagnostics", parse_telemetry_line(LINE))
+
+    def test_v2_requires_every_field_and_rejects_unknown_or_duplicate_keys(self):
+        for key in V2_DIAGNOSTICS:
+            parts = v2_line().split(b"|")
+            incomplete = b"|".join(p for p in parts if not p.startswith(key.encode() + b"="))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                parse_telemetry_line(incomplete)
+        for line in (v2_line() + b"|secret=hidden", v2_line() + b"|v=2", LINE + b"|v=2"):
+            with self.assertRaises(ValueError):
+                parse_telemetry_line(line)
+
+    def test_v2_rejects_invalid_diagnostic_numbers_without_echoing_values(self):
+        for key in V2_DIAGNOSTICS:
+            for value in ("NaN", "inf", "-inf", "1e999", "True", "", "private-value"):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError) as caught:
+                    parse_telemetry_line(v2_line(**{key: value}))
+                self.assertNotIn("private-value", str(caught.exception))
+
+    def test_v2_diagnostic_ranges(self):
+        invalid = {"v": [1, 3, "02"], "entry_sensor": [-1, 2], "exit_sensor": [-1, 2],
+                   "accepted_entries": [-1, 2**32], "accepted_exits": [-1, 2**32],
+                   "ignored_empty_exits": [-1, 2**32], "service_time_min": [0, -0.01],
+                   "wait_source": [-1, 2], "wifi_status": [-1, 7, 253, 256],
+                   "wifi_stage": [-1, 8], "wifi_reason": [-1, 256], "wifi_associated": [-1, 2],
+                   "rssi": [-128, 1], "wifi_channel": [-1, 15], "ssid_visible": [-2, 2],
+                   "wifi_auth": [-2, 17], "ip_ready": [-1, 2], "internet": [-1, 3],
+                   "thingspeak_state": [-1, 3], "cloud_age_sec": [-2, 2**32]}
+        for key, values in invalid.items():
+            for value in values + (["1.5"] if key != "service_time_min" else []):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    parse_telemetry_line(v2_line(**{key: value}))
+
+    def test_v2_valid_diagnostic_boundaries(self):
+        from local_live.serial_live import V2_INTEGER_RANGES, WIFI_STATUS_CODES
+        for key, bounds in V2_INTEGER_RANGES.items():
+            for value in bounds:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(parse_telemetry_line(v2_line(**{key:value}))["diagnostics"][key], value)
+        for value in WIFI_STATUS_CODES:
+            self.assertEqual(parse_telemetry_line(v2_line(wifi_status=value))["diagnostics"]["wifi_status"], value)
+
+    def test_v2_preserves_status_trend_and_finite_feature_validation(self):
+        for code, label in ((0,"LOW"), (1,"MEDIUM"), (2,"HIGH")):
+            self.assertEqual(parse_telemetry_line(v2_line().replace(b"status=0", f"status={code}".encode(), 1))["telemetry"]["current_status"], label)
+        for code, label in ((-1,"FALLING"), (0,"STABLE"), (1,"RISING")):
+            self.assertEqual(parse_telemetry_line(v2_line().replace(b"trend=1", f"trend={code}".encode(), 1))["telemetry"]["queue_trend"], label)
+        for key in ("er", "xr", "ng", "avg", "wait"):
+            parts = v2_line().decode().split("|")
+            for value in ("NaN", "inf", "1e999"):
+                line = "|".join(f"{key}={value}" if p.startswith(key+"=") else p for p in parts)
+                with self.assertRaises(ValueError):
+                    parse_telemetry_line(line)
+
+    def test_v2_line_limit_includes_newline(self):
+        self.assertEqual(MAX_LINE_BYTES, 1024)
+        base = v2_line(service_time_min="2.") + b"\n"
+        padded = base.replace(b"service_time_min=2.", b"service_time_min=2." + b"0" * (1024-len(base)))
+        self.assertEqual(len(padded), 1024)
+        parse_telemetry_line(padded)
+        with self.assertRaises(ValueError):
+            parse_telemetry_line(padded[:-1] + b"0\n")
+
+    def test_firmware_v2_format_matches_parser_and_fits_wire_limit(self):
+        # Check the actual printf format, without opening secrets or running hardware.
+        firmware = (Path(__file__).resolve().parents[1] /
+                    "firmware/smart_queue_cloud/smart_queue_cloud.ino").read_text()
+        serial_function = firmware.split("void updateSerialTelemetry(uint32_t now) {", 1)[1]
+        format_block = serial_function.split("snprintf(line, sizeof(line),", 1)[1].split(
+            "(unsigned long)snapshot.queueCount", 1)[0]
+        format_text = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', format_block))
+        values = dict(V2_DIAGNOSTICS, q=0xFFFFFFFF, er=1e15, xr=1e15, ng=-1e15,
+                      avg=4294967295.0, wait=42949672950.0, status=2, trend=-1, wifi=0, cloud=0,
+                      accepted_entries=0xFFFFFFFF, accepted_exits=0xFFFFFFFF,
+                      ignored_empty_exits=0xFFFFFFFF, service_time_min=9.999,
+                      cloud_age_sec=4294967)
+        arguments = [values[part.split("=",1)[0]] for part in format_text.split("|")[1:] if "%" in part]
+        wire = (format_text % tuple(arguments)).encode("ascii")
+        self.assertLessEqual(len(wire), MAX_LINE_BYTES)
+        parsed = parse_telemetry_line(wire)
+        self.assertEqual(set(parsed["diagnostics"]), set(V2_DIAGNOSTICS))
+        self.assertEqual(list(parsed["telemetry"]), FEATURES)
+
     def test_valid_line_and_exact_feature_snapshot(self):
         result = parse_telemetry_line(LINE + b"\r\n")
         self.assertEqual(list(result["telemetry"]), FEATURES)
@@ -90,6 +193,9 @@ class TestSerialParsing(unittest.TestCase):
 
 class TestSerialReader(unittest.TestCase):
     def setUp(self):
+        store = patch("local_live.serial_live.HardwareTelemetryStore")
+        store.start()
+        self.addCleanup(store.stop)
         self.predictor=Mock()
         self.predictor.predict.return_value={"predicted_status":"HIGH", "prediction_horizon_minutes":10,
                                              "probabilities":{"LOW":0.1,"MEDIUM":0.2,"HIGH":0.7}}
@@ -167,7 +273,7 @@ class TestSerialReader(unittest.TestCase):
         self.assertEqual(self.reader.latest()["telemetry"]["queue_count"],2)
 
     def test_fragmented_and_oversized_lines(self):
-        chunks=iter([b"diagnostic\nSQ|"+b"x"*600, b"\n"+LINE[:20], LINE[20:]+b"\r\n"])
+        chunks=iter([b"diagnostic\nSQ|"+b"x"*(MAX_LINE_BYTES+1), b"\n"+LINE[:20], LINE[20:]+b"\r\n"])
         def read(size):
             try:
                 return next(chunks)
@@ -177,6 +283,26 @@ class TestSerialReader(unittest.TestCase):
         connection=Mock(read=read)
         self.reader._read_connection(connection)
         self.assertEqual(self.reader.latest()["telemetry"]["queue_count"],2)
+
+    def test_v2_reader_exposes_diagnostics_but_predicts_only_features(self):
+        self.assertTrue(self.reader._accept_line(v2_line()))
+        result = self.reader.latest()
+        self.assertEqual(result["diagnostics"], V2_DIAGNOSTICS)
+        self.predictor.predict.assert_called_once_with(parse_telemetry_line(LINE)["telemetry"])
+        result["diagnostics"]["wifi_reason"] = 0
+        self.assertEqual(self.reader.latest()["diagnostics"]["wifi_reason"], 202)
+
+    def test_fragmented_v2_after_oversize_recovers(self):
+        wire = b"SQ|" + b"x" * 1024 + b"\n" + v2_line() + b"\n"
+        chunks = iter(wire[i:i+19] for i in range(0, len(wire), 19))
+        def read(size):
+            chunk = next(chunks, None)
+            if chunk is None:
+                self.reader._stop.set()
+                return b""
+            return chunk
+        self.reader._read_connection(Mock(read=read))
+        self.assertEqual(self.reader.latest(predict=False)["diagnostics"], V2_DIAGNOSTICS)
 
     def test_silent_connection_returns_for_retry(self):
         connection=Mock()
