@@ -679,6 +679,7 @@ const ctx={console,Date,Intl,Math,Number,String,Object,Array,Set,Promise,Blob,Ab
  setTimeout:()=>1,clearTimeout(){},setInterval:()=>1,
  URL:{createObjectURL:blob=>{blobs.push(blob);return 'blob:test';},revokeObjectURL(){}},
  fetch:async url=>{urls.push(url);if(url==='/api/live'){if(liveFailure)throw Error('network down');return {ok:true,json:async()=>input.live};}
+ if(url==='/api/hardware-evidence')return {ok:!historyFailure,json:async()=>({ok:!historyFailure,total_samples:1053,records:input.evidence??[]})};
  assert(url.startsWith('/api/history?results='));return {ok:!historyFailure,json:async()=>historyFailure?{ok:false}:input.history};}
 };
 vm.createContext(ctx);vm.runInContext(input.script,ctx);
@@ -740,6 +741,20 @@ const settle=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmedia
  nodes.get('pause-live').events.click();clock+=6000;vm.runInContext('tick()',ctx);
  assert.equal(nodes.get('ai-active').hidden,true);assert.notEqual(nodes.get('evidence-ai').textContent,'ACTIVE');
  assert.equal(nodes.get('recent-records').children.length,15);
+ input.evidence=Array.from({length:53},(_,i)=>({received_at_utc:'2026-10-17T12:30:00Z',queue_count:String(53-i),estimated_wait_min:'4.0',current_status:'LOW',queue_trend:'STABLE',accepted_entries:'60',accepted_exits:'7'}));
+ await nodes.get('refresh-evidence').events.click();
+ assert.equal(nodes.get('raw-total').textContent,'1053');assert.equal(nodes.get('raw-records').children.length,25);
+ assert.equal(nodes.get('raw-page').textContent,'Page 1 of 3');assert.equal(nodes.get('raw-prev').disabled,true);
+ assert.equal(nodes.get('raw-records').children[0].children[1].textContent,'53');
+ const evidenceCalls=urls.filter(u=>u==='/api/hardware-evidence').length;
+ nodes.get('raw-next').events.click();assert.equal(nodes.get('raw-records').children[0].children[1].textContent,'28');
+ nodes.get('raw-next').events.click();assert.equal(nodes.get('raw-records').children.length,3);assert.equal(nodes.get('raw-page').textContent,'Page 3 of 3');assert.equal(nodes.get('raw-next').disabled,true);
+ nodes.get('raw-next').events.click();assert.equal(nodes.get('raw-records').children.length,3);
+ nodes.get('raw-prev').events.click();assert.equal(nodes.get('raw-page').textContent,'Page 2 of 3');
+ assert.equal(urls.filter(u=>u==='/api/hardware-evidence').length,evidenceCalls);
+ input.evidence=[];await nodes.get('refresh-evidence').events.click();assert.equal(nodes.get('raw-page').textContent,'No samples');
+ assert.equal(nodes.get('raw-prev').disabled,true);assert.equal(nodes.get('raw-next').disabled,true);
+ historyFailure=true;await nodes.get('refresh-evidence').events.click();assert.equal(nodes.get('raw-total').textContent,'Unavailable');assert.equal(nodes.get('raw-page').textContent,'Unavailable');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
         result=subprocess.run(["node","-e",harness],input=json.dumps(data),encoding="utf-8",

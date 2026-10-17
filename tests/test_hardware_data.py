@@ -7,7 +7,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from local_live.hardware_data import CSV_COLUMNS, EVENT_COLUMNS, HardwareTelemetryStore, queue_events_csv
+from local_live.hardware_data import CSV_COLUMNS, EVENT_COLUMNS, HardwareTelemetryStore, hardware_evidence, queue_events_csv
 from local_live.serial_live import SerialLive, parse_telemetry_line
 
 V2 = (b"SQ|v=2|q=2|er=1.000|xr=0.500|ng=0.500|avg=2.000|wait=4.000|status=0|trend=1|wifi=1|cloud=1"
@@ -335,6 +335,92 @@ class TestQueueEvents(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertNotIn(b'private-token-or-webhook', body)
         self.assertIn(b'Queue events export unavailable', body)
+
+
+class TestHardwareEvidence(unittest.TestCase):
+    def rows(self, count):
+        rows = []
+        for sequence in range(1, count + 1):
+            row = dict.fromkeys(CSV_COLUMNS, "")
+            row.update(row_id=f"session:{sequence}", session_id="session", sample_sequence=str(sequence),
+                received_at_utc=(datetime(2026, 10, 17, tzinfo=timezone.utc)+timedelta(seconds=sequence)).isoformat(),
+                queue_count="2", entry_rate_per_min="1.0", exit_rate_per_min="0.5",
+                net_growth_rate_per_min="0.5", rolling_avg_queue="2.0", estimated_wait_min="4.0",
+                current_status="LOW", queue_trend="STABLE", accepted_entries=str(sequence+2), accepted_exits=str(sequence))
+            rows.append(row)
+        return rows
+
+    def raw(self, rows):
+        out = io.StringIO(newline="")
+        writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
+        writer.writeheader(); writer.writerows(rows)
+        return out.getvalue().encode()
+
+    def test_latest_thousand_ordered_by_timestamp_not_lexical_id(self):
+        rows = self.rows(1205)
+        result = hardware_evidence(self.raw(list(reversed(rows))))
+        self.assertEqual(result['total_samples'],1205)
+        self.assertEqual(len(result['records']),1000)
+        self.assertEqual(result['records'][0],rows[-1])
+        self.assertEqual(result['records'][-1],rows[205])
+        self.assertEqual([int(r['sample_sequence']) for r in result['records']],list(range(1205,205,-1)))
+
+    def test_tied_timestamps_keep_distinct_samples_in_reverse_append_order(self):
+        rows = self.rows(30)
+        for row in rows: row['received_at_utc'] = rows[0]['received_at_utc']
+        result = hardware_evidence(self.raw(rows))
+        self.assertEqual([r['sample_sequence'] for r in result['records']],list(map(str,range(30,0,-1))))
+
+    def test_duplicates_and_invalid_rows_are_neither_padded_nor_exported(self):
+        rows = self.rows(6)
+        rows[1]['accepted_entries']='-1'
+        rows[2]['estimated_wait_min']='nan'
+        rows[3]['received_at_utc']='invalid'
+        rows[4]['entry_rate_per_min']='inf'
+        result = hardware_evidence(self.raw(rows+[rows[-1]]))
+        self.assertEqual(result['total_samples'],2)
+        self.assertEqual(result['invalid_rows'],4)
+        self.assertEqual([r['sample_sequence'] for r in result['records']],['6','1'])
+
+    def test_offline_api_and_download_counts_match_and_preserve_raw(self):
+        from dashboard.app import Dashboard, make_handler
+        for count in (0, 1, 24, 25, 26, 999, 1000, 1001):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
+                raw = self.raw(self.rows(count))
+                path = Path(root)/'hardware_telemetry.csv';path.write_bytes(raw)
+                store = HardwareTelemetryStore(path,webhook='',sync_token='')
+                reader=Mock();reader.local_csv_bytes.side_effect=store.export_bytes
+                bridge=Mock()
+                with patch.dict('os.environ',{'SMART_QUEUE_DATA_SOURCE':'local'}):
+                    dashboard=Dashboard(bridge,local_reader=reader)
+                status,_,body=dashboard.response('/api/hardware-evidence')
+                data=json.loads(body)
+                self.assertEqual(status,200)
+                self.assertEqual(data['total_samples'],count)
+                self.assertEqual(len(data['records']),min(count,1000))
+                status,mime,body=dashboard.response('/download-latest-readings.csv')
+                self.assertEqual(status,200);self.assertTrue(mime.startswith('text/csv'))
+                exported=csv.DictReader(io.StringIO(body.decode()))
+                self.assertEqual(exported.fieldnames,list(CSV_COLUMNS))
+                exported=list(exported)
+                self.assertEqual(len(exported),min(count,1000))
+                self.assertEqual([r['received_at_utc'] for r in exported],[r['received_at_utc'] for r in data['records']])
+                self.assertEqual(path.read_bytes(),raw)
+                reader.start.assert_not_called();bridge.poll_telemetry.assert_not_called();bridge.history.assert_not_called()
+                handler=object.__new__(make_handler(dashboard));handler.path='/download-latest-readings.csv'
+                handler.wfile=io.BytesIO();handler.send_header=Mock();handler.send_response=Mock();handler.end_headers=Mock()
+                with patch('dashboard.app.utc_now',return_value=datetime(2026,10,17,tzinfo=timezone.utc)):handler.do_GET()
+                handler.send_header.assert_any_call('Content-Disposition','attachment; filename="smart_queue_latest_1000_readings_2026-10-17.csv"')
+
+    def test_unavailable_is_distinct_from_empty_and_never_exposes_error(self):
+        from dashboard.app import Dashboard
+        reader=Mock();reader.local_csv_bytes.side_effect=OSError('PRIVATE-WEBHOOK')
+        with patch.dict('os.environ',{'SMART_QUEUE_DATA_SOURCE':'local'}):
+            dashboard=Dashboard(Mock(),local_reader=reader)
+        for path in ('/api/hardware-evidence','/download-latest-readings.csv'):
+            status,_,body=dashboard.response(path)
+            self.assertEqual(status,503);self.assertNotIn(b'PRIVATE-WEBHOOK',body)
+        with self.assertRaises(ValueError): hardware_evidence(b'wrong,header\n')
 
 
 if __name__ == "__main__":

@@ -112,6 +112,49 @@ def queue_events_csv(raw_csv: bytes) -> bytes:
 
 
 
+def hardware_evidence(raw_csv: bytes) -> dict[str, Any]:
+    """Select the latest 1,000 valid unique raw samples, newest first.
+
+    The input is a locked CSV snapshot from the existing store. Return original
+    field values for export; never rewrite, pad or sample the underlying data.
+    Tied timestamps follow append order so separate received samples survive.
+    """
+    reader = csv.DictReader(io.StringIO(raw_csv.decode("utf-8-sig"), newline=""))
+    if not set(CSV_COLUMNS) <= set(reader.fieldnames or ()):
+        raise ValueError("Hardware evidence requires the local raw CSV schema")
+    samples, seen, invalid = [], set(), 0
+    for position, row in enumerate(reader):
+        try:
+            stamp = datetime.fromisoformat(row["received_at_utc"].replace("Z", "+00:00"))
+            if stamp.tzinfo is None or stamp.utcoffset() is None or None in row:
+                raise ValueError("Invalid timestamp or row")
+            for key in ("sample_sequence", "queue_count", "accepted_entries", "accepted_exits"):
+                value = row[key]
+                if not value or not value.isascii() or not value.isdecimal():
+                    raise ValueError("Invalid count")
+                if key != "sample_sequence" and int(value) > 0xFFFFFFFF:
+                    raise ValueError("Count out of range")
+            if (int(row["sample_sequence"]) < 1 or not row["session_id"]
+                    or row["row_id"] != f"{row['session_id']}:{int(row['sample_sequence'])}"):
+                raise ValueError("Invalid sample identity")
+            for key in ("entry_rate_per_min", "exit_rate_per_min", "net_growth_rate_per_min",
+                        "rolling_avg_queue", "estimated_wait_min"):
+                value = float(row[key])
+                if not math.isfinite(value) or (key != "net_growth_rate_per_min" and value < 0):
+                    raise ValueError("Invalid numeric value")
+            if row["current_status"] not in ("LOW", "MEDIUM", "HIGH") or row["queue_trend"] not in ("RISING", "STABLE", "FALLING"):
+                raise ValueError("Invalid label")
+            if row["row_id"] in seen:
+                continue
+            seen.add(row["row_id"])
+            samples.append((stamp, position, {key: row[key] for key in CSV_COLUMNS}))
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            invalid += 1
+    samples.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return {"total_samples": len(samples), "invalid_rows": invalid,
+            "records": [row for _, _, row in samples[:1000]]}
+
+
 def default_csv_path() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "real" / "hardware_telemetry.csv"
 

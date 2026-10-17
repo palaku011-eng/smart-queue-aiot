@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from cloud.thingspeak_live import ThingSpeakLive, parse_timestamp, validate_results
-from local_live.hardware_data import queue_events_csv
+from local_live.hardware_data import CSV_COLUMNS as RAW_COLUMNS, hardware_evidence, queue_events_csv
 from local_live.serial_live import FRESH_SECONDS, WAITING_MESSAGE, SerialLive
 
 HOST = "127.0.0.1"
@@ -41,7 +41,7 @@ def validated_prediction(prediction: Any) -> dict | None:
     if probabilities is not None:
         if not isinstance(probabilities, dict) or set(probabilities) != set(LABELS):
             return None
-        if any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+        if any(type(value) not in (int, float) or not 0 <= value <= 1 or not math.isfinite(value)
                for value in probabilities.values()):
             return None
         if not math.isclose(sum(probabilities.values()), 1.0, abs_tol=1e-6, rel_tol=1e-6):
@@ -330,6 +330,22 @@ class Dashboard:
                 return 200, "text/plain; charset=utf-8", b"OK\n"
             if url.path == "/api/live":
                 return json_response(*self.live())
+            if url.path in ("/api/hardware-evidence", "/download-latest-readings.csv"):
+                try:
+                    evidence = hardware_evidence(self._local_csv_bytes())
+                    if url.path == "/api/hardware-evidence":
+                        fields = ("received_at_utc", "queue_count", "estimated_wait_min",
+                                  "current_status", "queue_trend", "accepted_entries", "accepted_exits")
+                        return json_response(200, {"ok": True, "total_samples": evidence["total_samples"],
+                            "invalid_rows": evidence["invalid_rows"],
+                            "records": [{key: row[key] for key in fields} for row in evidence["records"]]})
+                    output = io.StringIO(newline="")
+                    writer = csv.DictWriter(output, fieldnames=RAW_COLUMNS)
+                    writer.writeheader()
+                    writer.writerows(evidence["records"])
+                    return 200, "text/csv; charset=utf-8", output.getvalue().encode("utf-8")
+                except Exception:
+                    return json_response(503, {"ok": False, "error": "Local hardware evidence unavailable. Check local CSV storage."})
             if url.path == "/download-events.csv":
                 try:
                     body = queue_events_csv(self._local_csv_bytes())
@@ -377,6 +393,8 @@ def make_handler(dashboard: Dashboard) -> type[BaseHTTPRequestHandler]:
                 prefix = "smart_queue_real_hardware" if route == "/download-local.csv" else "smart_queue_hardware"
                 filename = (f"smart_queue_events_{utc_now().date().isoformat()}.csv" if route == "/download-events.csv"
                             else f"{prefix}_telemetry_{utc_now().date().isoformat()}.csv")
+                if route == "/download-latest-readings.csv":
+                    filename = f"smart_queue_latest_1000_readings_{utc_now().date().isoformat()}.csv"
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
             try:
@@ -597,6 +615,10 @@ PAGE = r"""<!doctype html>
 <div id="rate-panel" role="tabpanel" aria-labelledby="rate-tab" hidden><div class="legend"><span style="--series:var(--green)">Entry rate</span><span style="--series:var(--amber)">Exit rate</span></div><div class="chart-box"><canvas id="rate-chart" tabindex="0" aria-label="Entry and exit rates history chart"></canvas><div class="tooltip" hidden></div></div></div>
 <div id="status-panel" role="tabpanel" aria-labelledby="status-tab" hidden><div class="legend"><span>Actual observations in the loaded history</span></div><div class="chart-box"><canvas id="status-chart" tabindex="0" aria-label="Congestion status over time"></canvas><div class="tooltip" hidden></div></div></div></section>
 <details class="panel technical" id="technical-details"><summary>Technical Details</summary>
+<section class="panel" aria-label="Real Hardware Data Evidence"><div class="section-head"><div><h2>Real Hardware Data Evidence</h2><p>Total valid locally stored samples: <strong id="raw-total">Unavailable</strong></p></div><div class="actions"><button id="refresh-evidence">Refresh Evidence</button><a class="button" href="/download-latest-readings.csv">Download Latest 1000 Readings CSV</a></div></div>
+<p class="muted" id="raw-state" role="status">Open Technical Details to load local evidence.</p>
+<div class="table-wrap"><table><thead><tr><th>Timestamp (local)</th><th>Queue</th><th>Estimated wait (min)</th><th>Status</th><th>Trend</th><th>Accepted entries</th><th>Accepted exits</th></tr></thead><tbody id="raw-records"><tr><td colspan="7">Evidence not loaded.</td></tr></tbody></table></div>
+<div class="actions"><button id="raw-prev" disabled>Previous</button><span id="raw-page">No page loaded</span><button id="raw-next" disabled>Next</button></div></section>
 <section class="panel export"><div class="actions"><a class="button" href="/download-local.csv">Download Raw Hardware CSV</a></div><small>Complete stored readings with current Google sync flags. The original raw CSV is never changed by either export.</small></section>
 <section class="panel"><h3>DATASET EVIDENCE</h3><p>Persisted USB samples: <strong id="collection-summary">&mdash;</strong> &middot; Google acknowledged: <strong id="synced-count">&mdash;</strong></p><p id="collection-start">Raw readings remain in the append-only CSV.</p><p>Latest cloud entry: <span id="entry-id">&mdash;</span></p></section>
 <div class="metadata"><span>Channel: <span id="channel">—</span></span><span><span id="timestamp-label">Telemetry UTC:</span> <time id="cloud-utc">—</time></span><span>Local time: <time id="cloud-local">—</time></span><span id="updated-age">Awaiting telemetry</span></div>
@@ -627,6 +649,7 @@ let refreshMs=REFRESH_MS;
 let paused=false, liveBusy=false, nextRefresh=performance.now()+refreshMs;
 let lastLive=null, receivedAt=0, transportOK=false, historyRows=[], historySummary=null, historyRequest=0;
 let historySource=null, historyBusy=false, lastHistoryRefresh=-Infinity;
+let evidenceRows=[],evidencePage=0,evidenceLoaded=false,evidenceBusy=false;
 const fmt = (value,digits=2) => value === null || value === undefined ? '—' : Number(value).toFixed(digits);
 const growth = value => value==null?'Unavailable':Number(value) === 0 ? '0.00' : (Number(value)>0?'+':'')+fmt(value);
 function text(id,value){const el=$(id);const next=String(value ?? '—');if(el.textContent!==next){el.textContent=next;}}
@@ -720,7 +743,7 @@ function updateLive(data){
 async function refreshLive(){
  if(liveBusy)return;liveBusy=true;$('refresh-live').disabled=true;
  try{const {response,data}=await getJSON('/api/live');if(data.cloud_status){updateLive(data);}else{throw Error('Unavailable');}if(!response.ok)transportOK=false;}
- catch{transportOK=false;updateFreshness();updateAI(null);updateStaffAction(null);updateDiagnostics(null);$('live-error').hidden=false;$('live-error').textContent='Live refresh failed. Last successful values remain visible; retrying next cycle.';}
+ catch{transportOK=false;text('google-sheets-state','UNAVAILABLE');updateFreshness();updateAI(null);updateStaffAction(null);updateDiagnostics(null);$('live-error').hidden=false;$('live-error').textContent='Live refresh failed. Last successful values remain visible; retrying next cycle.';}
  finally{liveBusy=false;$('refresh-live').disabled=false;nextRefresh=performance.now()+refreshMs;tick();}
 }
 function tick(){if(lastLive||!liveBusy)updateFreshness();const left=Math.max(0,Math.ceil((nextRefresh-performance.now())/1000));text('countdown',paused?'Live updates paused':liveBusy?'Refreshing live telemetry…':'Next refresh in '+left+'s');if(!paused&&!liveBusy&&left===0)refreshLive();}
@@ -752,6 +775,29 @@ async function loadHistory(){
 function changeHistoryRange(){historyRows=[];historySummary=null;renderStats();renderTable();drawAll();return loadHistory();}
 $('history-range').addEventListener('change',changeHistoryRange);$('history-size').addEventListener('change',changeHistoryRange);$('refresh-history').addEventListener('click',loadHistory);$('table-size').addEventListener('change',renderTable);
 $('download-loaded').addEventListener('click',()=>{const cell=value=>'"'+String(value).replaceAll('"','""')+'"';const exportFields=historySource==='local'?['row_id','session_id',...fields.filter(key=>key!=='entry_id')]:fields;const csv=[exportFields.join(','),...historyRows.map(row=>exportFields.map(key=>cell(row[key]??'')).join(','))].join('\r\n')+'\r\n';const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='smart_queue_'+historySource+'_history_'+new Date().toISOString().slice(0,10)+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
+
+function renderEvidence(){
+ const pages=Math.ceil(evidenceRows.length/25);
+ evidencePage=Math.max(0,Math.min(evidencePage,pages-1));
+ text('raw-page',pages?'Page '+(evidencePage+1)+' of '+pages:'No samples');
+ $('raw-prev').disabled=evidencePage===0;$('raw-next').disabled=!pages||evidencePage>=pages-1;
+ const rows=evidenceRows.slice(evidencePage*25,(evidencePage+1)*25);
+ if(!rows.length){const row=element('tr',''),cell=element('td','No valid local hardware samples stored.');cell.colSpan=7;row.append(cell);$('raw-records').replaceChildren(row);return;}
+ $('raw-records').replaceChildren(...rows.map(row=>{const tr=element('tr','');
+ for(const value of [new Date(row.received_at_utc).toLocaleString(),row.queue_count,row.estimated_wait_min,row.current_status,row.queue_trend,row.accepted_entries,row.accepted_exits])tr.append(element('td',value));return tr;}));
+}
+async function loadEvidence(){
+ if(evidenceBusy)return;evidenceBusy=true;$('refresh-evidence').disabled=true;text('raw-state','Reading local raw CSV...');
+ try{const {response,data}=await getJSON('/api/hardware-evidence');if(!response.ok||!data.ok)throw Error('Evidence unavailable');
+ evidenceRows=data.records;evidencePage=0;evidenceLoaded=true;text('raw-total',data.total_samples);renderEvidence();
+ text('raw-state','Latest '+evidenceRows.length+' valid samples, newest first. 25 rows per page. '+(data.invalid_rows?data.invalid_rows+' malformed rows excluded.':'')+' Refresh to include new readings.');}
+ catch{evidenceRows=[];evidencePage=0;evidenceLoaded=false;text('raw-total','Unavailable');renderEvidence();text('raw-state','Local hardware evidence unavailable. Retry with Refresh Evidence.');const row=element('tr',''),cell=element('td','Local CSV could not be read.');cell.colSpan=7;row.append(cell);$('raw-records').replaceChildren(row);text('raw-page','Unavailable');}
+ finally{evidenceBusy=false;$('refresh-evidence').disabled=false;}
+}
+$('technical-details').addEventListener('toggle',()=>{if($('technical-details').open&&!evidenceLoaded)loadEvidence();});
+$('refresh-evidence').addEventListener('click',loadEvidence);
+$('raw-prev').addEventListener('click',()=>{if(evidencePage>0){--evidencePage;renderEvidence();}});
+$('raw-next').addEventListener('click',()=>{if((evidencePage+1)*25<evidenceRows.length){++evidencePage;renderEvidence();}});
 
 const chartSpecs={
  'queue-chart':{fields:['queue_count'],names:['Queue'],colors:['#5de4b2'],unit:'People'},

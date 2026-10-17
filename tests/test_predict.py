@@ -75,6 +75,18 @@ class TestPredict(unittest.TestCase):
             "probabilities": {"LOW": 0.1, "MEDIUM": 0.2, "HIGH": 0.7},
         })
 
+    def test_current_high_and_future_low_are_valid_independent_labels(self):
+        self._save_classifier(FakeClassifier(predicted_status="LOW"))
+        result = self._predictor().predict({**self.snapshot, "current_status":"HIGH", "queue_count":11})
+        self.assertEqual(result["predicted_status"], "LOW")
+        self.assertEqual(result["prediction_horizon_minutes"], 10)
+
+    def test_invalid_model_probabilities_are_rejected(self):
+        predictor = self._predictor()
+        for values in ([[float("nan"),0.1,0.2]], [[float("inf"),0,0]], [[-0.1,0.6,0.5]], [[0.1,0.1,0.1]]):
+            with self.subTest(values=values), patch.object(predictor._model,"predict_proba",return_value=values):
+                with self.assertRaises(ValueError): predictor.predict(self.snapshot)
+
     def test_invalid_queue_trend(self) -> None:
         for value in ("UP", "rising", None, []):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "queue_trend"):

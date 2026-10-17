@@ -72,6 +72,38 @@ class ViewTests(unittest.TestCase):
         self.assertIn('ThingSpeak data read', html)
         self.assertNotIn('innerHTML', html)
 
+    def test_model_estimates_and_unavailable_training_ranges_are_disclosed(self):
+        html = render_dashboard()
+        self.assertIn("not verified real-world accuracy", html)
+        self.assertIn("Training feature ranges are unavailable", html)
+        self.assertIn("out-of-range reliability is not assessed", html)
+        self.assertIn("not a guarantee", render_audience())
+
+    def test_future_low_is_valid_when_fresh_current_status_is_high(self):
+        with patch.dict("os.environ", {"SMART_QUEUE_DISABLE_ML":"0"}):
+            dash, bridge, _ = self.make_dashboard()
+        bridge.predict_telemetry.return_value = {"predicted_status":"LOW",
+            "prediction_horizon_minutes":10, "probabilities":{"LOW":0.8,"MEDIUM":0.1,"HIGH":0.1}}
+        with patch('dashboard.app.utc_now', return_value=NOW):
+            _, result = dash.live()
+        self.assertEqual(result['telemetry']['current_status'],'HIGH')
+        self.assertEqual(result['prediction']['predicted_status'],'LOW')
+        self.assertEqual(result['ai_status'],'ACTIVE')
+
+    def test_bad_predictions_never_take_valid_usb_telemetry_offline(self):
+        dash, _, reader = self.make_dashboard(source="local")
+        for prediction in ({"predicted_status":"ERROR"},
+                {"predicted_status":"HIGH","prediction_horizon_minutes":5},
+                {"predicted_status":"HIGH","prediction_horizon_minutes":10,"probabilities":{"LOW":float('nan'),"MEDIUM":0,"HIGH":1}},
+                {"predicted_status":"HIGH","prediction_horizon_minutes":10,"probabilities":{"LOW":0.1,"MEDIUM":0.1,"HIGH":0.1}},
+                {"predicted_status":"HIGH","prediction_horizon_minutes":10,"probabilities":{"LOW":True,"MEDIUM":0,"HIGH":0}}):
+            reader.latest.return_value = {**live_cloud_record(), "ok":True,"age_seconds":0.1,"prediction":prediction}
+            status, result = dash.live()
+            self.assertEqual(status,200)
+            self.assertIsNone(result['prediction'])
+            self.assertNotEqual(result['ai_status'],'ACTIVE')
+            self.assertEqual(result['telemetry']['queue_count'],10)
+
     def test_stale_cloud_never_returns_active_ai_forecast(self):
         record = live_cloud_record((NOW - timedelta(hours=1)).isoformat())
         dash, bridge, _ = self.make_dashboard(record=record)
@@ -123,6 +155,9 @@ class ViewTests(unittest.TestCase):
         self.assertNotIn('<progress', html)
         self.assertNotIn('id="target"', html)
         self.assertIn('DATASET EVIDENCE', technical)
+        self.assertIn('Real Hardware Data Evidence', technical)
+        self.assertNotIn('Real Hardware Data Evidence', primary)
+        self.assertIn('Download Latest 1000 Readings CSV', technical)
         self.assertIn('href="/download-events.csv">Download Queue Events CSV', primary)
         self.assertNotIn('href="/download-local.csv"', primary)
         self.assertIn('href="/download-local.csv">Download Raw Hardware CSV', technical)
